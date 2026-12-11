@@ -1,0 +1,48 @@
+# Зависимости
+node_modules/
+**/node_modules/
+.venv/
+vendor/
+
+# Сборка и артефакты
+dist/
+build/
+.next/
+out/
+coverage/
+
+# Lock-файлы (если большие)
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Сгенерированное и минифицированное
+*.min.js
+*.map
+*.generated.*
+
+
+# --- Проект: Python, секреты и персональные данные клиентов ---------------
+.env
+.env.*
+!.env.example
+
+# Рабочие базы и журналы контактов: персональные данные не коммитим.
+dashboard/.data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Кэши и артефакты тестов.
+__pycache__/
+*.pyc
+.pytest_cache/
+dashboard/.cache/
+.gigacode/
+.gigaide/
+
+# Отчёты и выгрузки YCLIENTS.
+reports/
+*.xlsx
+.idea/
+.vscode/

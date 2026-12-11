@@ -1,0 +1,13 @@
+{
+  "hot": 0,
+  "warm_today": 10,
+  "warm_later": 0,
+  "warm_today_max_load_percent": 70,
+  "cold": {
+    "overload_percent": 70,
+    "overload_discount": 0,
+    "mid_min_percent": 30,
+    "mid_discount": 15,
+    "low_discount": 20
+  }
+}
