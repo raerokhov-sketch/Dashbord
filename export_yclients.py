@@ -15,7 +15,10 @@ import requests
 from dotenv import load_dotenv
 
 COMPANY_ID = 78021
-BASE_URL = "https://api.yclients.com/api/v1"
+DEFAULT_API_BASE = "https://partner-api.yclients.ru/api/v1"
+# Старый адрес — только на время перехода: YCLIENTS отключает его с 25.01.2027.
+# Обратная совместимость: YCLIENTS_API_BASE=https://api.yclients.com/api/v1
+BASE_URL = DEFAULT_API_BASE
 OUTPUT_FILE = f"yclients_{COMPANY_ID}_staff_services_price.xlsx"
 REQUEST_PAUSE_SEC = 0.35
 PAGE_SIZE = 100
@@ -35,6 +38,16 @@ def _require_env(name: str) -> str:
     if not value:
         raise YClientsError(f"Не задана переменная окружения {name}. Проверьте файл .env")
     return value
+
+
+def base_url() -> str:
+    """Адрес API YCLIENTS: YCLIENTS_API_BASE или значение по умолчанию.
+
+    Значение читается при каждом вызове, поэтому переопределение через
+    окружение работает без перезагрузки модуля.
+    """
+    value = os.getenv("YCLIENTS_API_BASE", "").strip()
+    return (value or BASE_URL).rstrip("/")
 
 
 def load_config() -> dict[str, str]:
@@ -105,7 +118,7 @@ def api_get(
     path: str,
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    url = f"{BASE_URL.rstrip('/')}/{path.lstrip('/')}"
+    url = f"{base_url()}/{path.lstrip('/')}"
     last_error: Exception | None = None
 
     for attempt in range(1, MAX_RETRIES + 1):

@@ -1,8 +1,9 @@
 ﻿from __future__ import annotations
 
+import os
 import unittest
 from datetime import date
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from dashboard.yclients_data import (
     MAX_VISIT_HISTORY_PAGE_SIZE,
@@ -175,6 +176,109 @@ class YclientsDataTests(unittest.TestCase):
             )
 
         self.assertEqual(requests[0]["count"], 777)
+
+
+class YclientsApiBaseTests(unittest.TestCase):
+    """Адрес API берётся из YCLIENTS_API_BASE; сеть не используется."""
+
+    def _ok_response(self) -> MagicMock:
+        response = MagicMock()
+        response.status_code = 200
+        response.json.return_value = {"success": True, "data": []}
+        return response
+
+    def _env_without_api_base(self) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in os.environ.items()
+            if key != "YCLIENTS_API_BASE"
+        }
+
+    def test_default_api_base_is_partner_api(self) -> None:
+        session = MagicMock()
+        session.get.return_value = self._ok_response()
+
+        with patch.dict(os.environ, self._env_without_api_base(), clear=True):
+            export_yclients.api_get(session, "/companies", params={"my": 1})
+
+        self.assertEqual(
+            session.get.call_args.args[0],
+            "https://partner-api.yclients.ru/api/v1/companies",
+        )
+
+    def test_env_overrides_api_base_for_old_address(self) -> None:
+        session = MagicMock()
+        session.get.return_value = self._ok_response()
+
+        with patch.dict(
+            os.environ,
+            {"YCLIENTS_API_BASE": "https://api.yclients.com/api/v1"},
+            clear=True,
+        ):
+            export_yclients.api_get(session, "/companies")
+
+        self.assertEqual(
+            session.get.call_args.args[0],
+            "https://api.yclients.com/api/v1/companies",
+        )
+
+    def test_trailing_slash_does_not_double_slash(self) -> None:
+        session = MagicMock()
+        session.get.return_value = self._ok_response()
+
+        with patch.dict(
+            os.environ,
+            {"YCLIENTS_API_BASE": "https://partner-api.yclients.ru/api/v1/"},
+            clear=True,
+        ):
+            export_yclients.api_get(session, "/companies")
+
+        url = session.get.call_args.args[0]
+        self.assertEqual(url, "https://partner-api.yclients.ru/api/v1/companies")
+        self.assertEqual(url.count("//"), 1)
+
+    def test_blank_env_falls_back_to_default_api_base(self) -> None:
+        for value in ("", "   "):
+            session = MagicMock()
+            session.get.return_value = self._ok_response()
+
+            with patch.dict(os.environ, {"YCLIENTS_API_BASE": value}, clear=True):
+                export_yclients.api_get(session, "/companies")
+
+            self.assertEqual(
+                session.get.call_args.args[0],
+                "https://partner-api.yclients.ru/api/v1/companies",
+            )
+
+    def test_retries_retry_429_but_not_403(self) -> None:
+        rate_limited = MagicMock()
+        rate_limited.status_code = 429
+        rate_limited.json.return_value = {"meta": {"message": "rate limit"}}
+        forbidden = MagicMock()
+        forbidden.status_code = 403
+        forbidden.json.return_value = {"meta": {"message": "forbidden"}}
+
+        session = MagicMock()
+        session.get.side_effect = [rate_limited, self._ok_response()]
+        with (
+            patch.dict(os.environ, self._env_without_api_base(), clear=True),
+            patch.object(export_yclients.time, "sleep"),
+        ):
+            payload = export_yclients.api_get(session, "/companies")
+
+        self.assertEqual(payload["data"], [])
+        self.assertEqual(session.get.call_count, 2)
+
+        session_403 = MagicMock()
+        session_403.get.return_value = forbidden
+        with (
+            patch.dict(os.environ, self._env_without_api_base(), clear=True),
+            patch.object(export_yclients.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(export_yclients.YClientsError, "HTTP 403"):
+                export_yclients.api_get(session_403, "/companies")
+
+        self.assertEqual(session_403.get.call_count, 1)
 
 
 if __name__ == "__main__":
