@@ -1,0 +1,25 @@
+# Нормализация переводов строк: рабочая копия на Windows, репозиторий — LF.
+# Это нужно и для Cline/редактора: смешанные CRLF/LF ломают сопоставление правок.
+* text=auto eol=lf
+
+*.py   text eol=lf
+*.md   text eol=lf
+*.yaml text eol=lf
+*.yml  text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.txt  text eol=lf
+*.sql  text eol=lf
+
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# Бинарные и сгенерированные файлы не трогаем.
+*.xlsx        binary
+*.sqlite3     binary
+*.sqlite3-wal binary
+*.sqlite3-shm binary
+*.png         binary
+*.jpg         binary
+*.ico         binary

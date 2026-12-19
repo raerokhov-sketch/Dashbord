@@ -72,6 +72,7 @@ from dashboard.invite_queue import (  # noqa: E402
     InviteQueueRequest,
     branch_timezone,
     build_invite_queue,
+    drop_answered_callbacks,
     horizon_days,
     horizon_text,
     load_exclusions,
@@ -452,12 +453,14 @@ def _paused_pairs(
     now: datetime,
     *,
     report_dirs: Iterable[Path],
+    store: Any | None = None,
 ) -> tuple[Exclusions, int]:
     """Правила контактов из единого хранилища (`dashboard/invite_queue.py`).
 
     Возвращает правила и длину паузы в днях: число берётся из
     `WHO_TO_INVITE_PAUSE_DAYS`, поэтому в сводке печатается фактическое.
     `report_dirs` сохранён в сигнатуре: файл и экран считают правила одинаково.
+    ``store`` — история визитов: записавшийся клиент не остаётся в перезвонах.
     """
     _ = report_dirs
     try:
@@ -471,7 +474,12 @@ def _paused_pairs(
         raise BranchReportError(
             f"{STAGE_PICK}: {exc}; файл не формируется."
         ) from exc
-    return rules, days
+    return (
+        drop_answered_callbacks(
+            rules, store, company_id=company_id, today=now.date()
+        ),
+        days,
+    )
 
 
 
@@ -592,6 +600,7 @@ def build_report_for_company(
         company_id,
         now,
         report_dirs=_report_directories(Path(output)),
+        store=store,
     )
     if paused.excluded_keys:
         print(

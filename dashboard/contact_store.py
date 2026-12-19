@@ -137,10 +137,65 @@ def mask_phone(value: Any) -> str:
 
     Полный номер не должен попадать ни в предупреждения импорта, ни в консоль.
     """
-    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    digits = phone_digits(value)
     if not digits:
         return "—"
     return "****" + digits[-4:]
+
+
+def phone_digits(value: Any) -> str:
+    """Только цифры номера: для `tel:` и ссылок мессенджеров."""
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
+def _normalized_phone(value: Any) -> str:
+    """11 цифр вида «7XXXXXXXXXX» или пустая строка."""
+    digits = phone_digits(value)
+    if len(digits) == 11 and digits[0] in "78":
+        return "7" + digits[1:]
+    return digits if len(digits) == 11 else ""
+
+
+def format_phone(value: Any) -> str:
+    """Номер для экрана: «+7 930 979-62-10», иначе исходный текст.
+
+    Один формат на весь проект: блок перезвона, карточка и отчёты не
+    дублируют правила. Некорректный номер возвращается как есть, чтобы не
+    потерять данные.
+    """
+    digits = _normalized_phone(value)
+    if not digits:
+        return _text(value)
+    return (
+        f"+{digits[0]} {digits[1:4]} {digits[4:7]}-{digits[7:9]}-{digits[9:11]}"
+    )
+
+
+def phone_for_tel(value: Any) -> str:
+    """Номер для ссылки `tel:`: «+79309796210» или пустая строка."""
+    digits = _normalized_phone(value)
+    return f"+{digits}" if digits else ""
+
+
+def whatsapp_link(value: Any) -> str:
+    """Ссылка WhatsApp по номеру: `https://wa.me/79309796210` (без плюса)."""
+    digits = _normalized_phone(value)
+    return f"https://wa.me/{digits}" if digits else ""
+
+
+def channel_link(channel: Any, phone: Any, *, telegram: str = "") -> str:
+    """Ссылка для канала связи; пустая строка — канал без ссылки.
+
+    WhatsApp открывается по номеру (`wa.me`), Telegram — только по username:
+    в наших данных username нет, поэтому Telegram остаётся текстом, пока его
+    не передали явно. Звонок и неизвестный канал — без ссылки.
+    """
+    name = _text(channel).lower()
+    if name == "whatsapp":
+        return whatsapp_link(phone)
+    if name == "telegram" and _text(telegram):
+        return f"https://t.me/{_text(telegram).lstrip('@')}"
+    return ""
 
 
 def _text(value: Any) -> str:

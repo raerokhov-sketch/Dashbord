@@ -46,3 +46,5 @@ reports/
 *.xlsx
 .idea/
 .vscode/
+
+_backup_*/

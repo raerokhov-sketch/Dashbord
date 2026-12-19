@@ -33,7 +33,7 @@
 # имя не угадывается.
 
 company_id: '183947'
-default: 'adm-03'
+default: 'adm-02'
 administrators:
   - id: 'adm-01'
     name: 'Зимилова О.'
@@ -43,4 +43,7 @@ administrators:
     active: true
   - id: 'adm-03'
     name: 'Ермолаева И.'
+    active: false
+  - id: 'adm-04'
+    name: 'Ерохов Н.Р.'
     active: true

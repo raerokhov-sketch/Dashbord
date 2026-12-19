@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -367,6 +367,85 @@ def load_exclusions(
         ) from exc
 
 
+def _visit_day(value: Any) -> date | None:
+    """Дата начала записи из ISO-строки `starts_at`."""
+    text = str(value or "")[:10]
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def drop_answered_callbacks(
+    exclusions: Exclusions,
+    store: VisitHistoryStore | None,
+    *,
+    company_id: str,
+    today: date,
+) -> Exclusions:
+    """Снять перезвон, если клиент уже записан после даты перезвона.
+
+    Фильтр только на чтении: `contact_store` не знает про YCLIENTS. Долг
+    закрывает:
+
+    * любая будущая запись клиента в этом филиале (любой мастер и
+      направление, дата `>= today`, не отменённая) — звонить не нужно;
+    * состоявшийся визит позже `callback_date`.
+
+    Отменённая запись и неявка в выборку не попадают, поэтому перезвон
+    возвращается сам. Записей нет — клиент остаётся в блоке.
+    """
+    if store is None or not exclusions.callbacks_due:
+        return exclusions
+    keys = list(exclusions.callbacks_due)
+    answered: set[str] = set()
+
+    try:
+        # Будущие записи: дата начала уже не раньше сегодняшнего дня.
+        for key, visits in dict(
+            store.client_key_bookings_many(company_id, keys, today=today) or {}
+        ).items():
+            for visit in visits or ():
+                visit_day = _visit_day(getattr(visit, "starts_at", ""))
+                if visit_day is not None and visit_day >= today:
+                    answered.add(str(key))
+                    break
+    except Exception:  # noqa: BLE001 - история не должна ломать экран
+        pass
+    remaining = [key for key in keys if key not in answered]
+    if remaining:
+        earliest = min(
+            exclusions.callbacks_due[key].callback_date for key in remaining
+        ) + timedelta(days=1)
+        if earliest <= today:
+            try:
+                for key, visits in dict(
+                    store.client_key_visits_many(
+                        company_id, remaining, earliest, today
+                    )
+                    or {}
+                ).items():
+                    for visit in visits or ():
+                        visit_day = _visit_day(getattr(visit, "starts_at", ""))
+                        if visit_day is not None and visit_day > (
+                            exclusions.callbacks_due[str(key)].callback_date
+                        ):
+                            answered.add(str(key))
+                            break
+            except Exception:  # noqa: BLE001 - история не должна ломать экран
+                pass
+    if not answered:
+        return exclusions
+    return replace(
+        exclusions,
+        callbacks_due={
+            key: item
+            for key, item in exclusions.callbacks_due.items()
+            if key not in answered
+        },
+    )
+
+
 def build_invite_queue(
     request: InviteQueueRequest,
     *,
@@ -393,6 +472,13 @@ def build_invite_queue(
             contact_log_path=request.contact_log_path,
             pause_days=request.pause_days,
         )
+    # Запись после даты перезвона снимает долг: фильтр только на чтении.
+    exclusions = drop_answered_callbacks(
+        exclusions,
+        request.store,
+        company_id=request.company_id,
+        today=request.now.date(),
+    )
     return builder(
         request.store,
         request.company_id,

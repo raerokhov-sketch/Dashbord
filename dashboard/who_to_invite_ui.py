@@ -106,8 +106,10 @@ from dashboard.contact_store import (
     SOURCE_UI,
     Exclusions,
     ContactStoreError,
+    channel_link,
     clear_events,
-    mask_phone,
+    format_phone,
+    phone_for_tel,
     record_event,
 )
 from dashboard.offer_draft import (
@@ -141,6 +143,7 @@ from dashboard.invite_queue import (
     InviteQueueError,
     InviteQueueRequest,
     build_invite_queue,
+    drop_answered_callbacks,
     horizon_text,
     load_exclusions,
 )
@@ -3073,7 +3076,8 @@ def callbacks_due_rows(
     """Строки блока «Перезвонить сегодня» из правил контактов.
 
     Просроченные идут сверху: дата перезвона уже прошла — это долг перед
-    клиентом. Телефон маскируется: в списке видны только последние 4 цифры.
+    клиентом. Номер показывается полностью со ссылкой `tel:` (по нему звонят)
+    и каналом, которым связались в прошлый раз.
     """
     if rules is None or not rules.callbacks_due:
         return []
@@ -3082,10 +3086,15 @@ def callbacks_due_rows(
     rows: list[dict[str, Any]] = []
     for key, item in rules.callbacks_due.items():
         overdue = item.days_overdue(today)
+        tel = phone_for_tel(key)
+        phone_text = format_phone(key) or key
+        title = CONTACT_TITLES.get(item.channel, item.channel or "—")
+        link = channel_link(item.channel, key)
         rows.append(
             {
                 "Клиент": mapping.get(key, "") or "имя не указано",
-                "Телефон": mask_phone(key),
+                "Телефон": f"[{phone_text}](tel:{tel})" if tel else phone_text,
+                "Канал": f"[{title}]({link})" if link else title,
                 "Перезвонить": f"{item.callback_date:%d.%m.%Y}",
                 "Состояние": (
                     "сегодня" if overdue == 0 else f"просрочено {overdue} дн."
@@ -3747,6 +3756,14 @@ def render_who_to_invite(
     except InviteQueueError as exc:
         st.error(f"Филиал {company_id}: {STAGE_PICK} — {exc}")
         return
+    # Запись после даты перезвона снимает долг: фильтр только на чтении.
+    history_store = store or VisitHistoryStore(STORE_PATH)
+    paused = drop_answered_callbacks(
+        paused,
+        history_store,
+        company_id=company_id,
+        today=current.date(),
+    )
     if paused.excluded_keys:
         st.caption(
             f"Правила контактов: {len(paused.excluded_keys)} клиентов исключены "
