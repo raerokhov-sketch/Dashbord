@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -15,8 +15,88 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import build_daily_report as cli  # noqa: E402
+from dashboard.admin_registry import Administrator  # noqa: E402
+from dashboard.daily_report import (  # noqa: E402
+    DailyReport,
+    ReportHeader,
+    RevenueBlock,
+    RevenueDay,
+)
+from dashboard.daily_report_sheets import write_report_to_sheets  # noqa: E402
+from dashboard.sheets.client import GoogleSheetsClient  # noqa: E402
 
 COMPANIES = "78021,99817,183947,578943"
+
+
+class _FailingRequest:
+    def execute(self):
+        raise RuntimeError("Google недоступен")
+
+
+class _FailingValues:
+    def get(self, **kwargs):
+        return _FailingRequest()
+
+    def append(self, **kwargs):
+        return _FailingRequest()
+
+    def update(self, **kwargs):
+        return _FailingRequest()
+
+
+class _FailingSpreadsheets:
+    def get(self, **kwargs):
+        return _FailingRequest()
+
+    def batchUpdate(self, **kwargs):
+        return _FailingRequest()
+
+    def values(self):
+        return _FailingValues()
+
+
+class FailingService:
+    """Поддельный сервис Google API: любой запрос падает без сети."""
+
+    def spreadsheets(self):
+        return _FailingSpreadsheets()
+
+
+def _minimal_report(*, release_id: str = "DR-78021-20261118-01") -> DailyReport:
+    day = date(2026, 11, 18)
+    header = ReportHeader(
+        company_id="78021",
+        company_title="Точка красоты",
+        work_date=day,
+        administrator=Administrator(id="adm-01", name="Иванова Мария"),
+        release_id=release_id,
+        task_id="daily-report-78021-20261118",
+        generated_at=datetime(2026, 11, 18, 9, 0, tzinfo=timezone.utc),
+        timezone_name="Europe/Moscow",
+    )
+    revenue = RevenueBlock(
+        days=(
+            RevenueDay(
+                day=day,
+                label="Сегодня",
+                records_total=1,
+                cancelled=0,
+                pending=0,
+                confirmed=1,
+                visited=0,
+                amount=1500.0,
+                cancelled_amount=0.0,
+            ),
+        )
+    )
+    return DailyReport(
+        header=header,
+        revenue=revenue,
+        gantt=(),
+        problems=(),
+        windows=(),
+        calls=(),
+    )
 
 
 class CompanyIdParsingTests(unittest.TestCase):
@@ -370,6 +450,220 @@ class HistoryFreshnessTests(unittest.TestCase):
         )
 
         cli.ensure_fresh_history(fresh, "78021", date(2026, 12, 2))
+
+
+class FormatArgumentTests(unittest.TestCase):
+    def test_default_format_is_xlsx(self) -> None:
+        args = cli.parse_args([])
+
+        self.assertEqual(args.format, "xlsx")
+
+    def test_format_choices_are_accepted(self) -> None:
+        for value in ("xlsx", "sheets", "both"):
+            self.assertEqual(cli.parse_args(["--format", value]).format, value)
+
+    def test_invalid_format_is_usage_error(self) -> None:
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                cli.parse_args(["--format", "docx"])
+
+        self.assertEqual(caught.exception.code, 2)
+
+
+class WriteOutputsTests(unittest.TestCase):
+    def test_default_xlsx_writes_file_without_sheets(self) -> None:
+        seen: list[DailyReport] = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            outputs = cli.write_report_outputs(
+                _minimal_report(),
+                output,
+                sheets_writer=seen.append,
+            )
+
+            self.assertTrue(output.exists())
+            self.assertEqual(outputs.xlsx_path, output)
+            self.assertFalse(outputs.sheets_written)
+            self.assertIsNone(outputs.sheets_error)
+        self.assertEqual(seen, [])
+
+    def test_both_writes_xlsx_first_and_keeps_file_on_google_error(self) -> None:
+        seen: list[tuple[str, bool]] = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            def failing_sheets(daily: DailyReport) -> None:
+                seen.append(("sheets", output.exists()))
+                raise RuntimeError("Google недоступен")
+
+            outputs = cli.write_report_outputs(
+                _minimal_report(),
+                output,
+                report_format="both",
+                administrators=(),
+                sheets_writer=failing_sheets,
+            )
+
+            self.assertTrue(output.exists())
+            self.assertEqual(outputs.xlsx_path, output)
+            self.assertFalse(outputs.sheets_written)
+            self.assertIn("Google недоступен", outputs.sheets_error or "")
+        self.assertEqual(seen, [("sheets", True)])
+
+    def test_both_success_keeps_xlsx_and_marks_sheets_written(self) -> None:
+        seen: list[DailyReport] = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            outputs = cli.write_report_outputs(
+                _minimal_report(),
+                output,
+                report_format="both",
+                administrators=(),
+                sheets_writer=seen.append,
+            )
+
+            self.assertTrue(output.exists())
+            self.assertTrue(outputs.sheets_written)
+            self.assertIsNone(outputs.sheets_error)
+        self.assertEqual(len(seen), 1)
+
+    def test_sheets_only_success_skips_xlsx(self) -> None:
+        seen: list[DailyReport] = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            outputs = cli.write_report_outputs(
+                _minimal_report(),
+                output,
+                report_format="sheets",
+                sheets_writer=seen.append,
+            )
+
+            self.assertFalse(output.exists())
+            self.assertIsNone(outputs.xlsx_path)
+            self.assertTrue(outputs.sheets_written)
+        self.assertEqual(len(seen), 1)
+
+    def test_sheets_only_error_raises_branch_sheets_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            def failing_sheets(daily: DailyReport) -> None:
+                raise RuntimeError("нет доступа к таблице")
+
+            with self.assertRaises(cli.BranchSheetsError) as caught:
+                cli.write_report_outputs(
+                    _minimal_report(),
+                    output,
+                    report_format="sheets",
+                    sheets_writer=failing_sheets,
+                )
+
+            self.assertFalse(output.exists())
+        self.assertIn("нет доступа к таблице", str(caught.exception))
+
+    def test_google_api_error_keeps_xlsx(self) -> None:
+        client = GoogleSheetsClient(
+            service_account_json="missing-key.json",
+            spreadsheet_id="test-table",
+            retries=0,
+            timeout=1.0,
+            sleep=lambda _seconds: None,
+            service=FailingService(),
+        )
+        settings = {"sheet_summary": "Сводка", "sheet_calls": "Кого позвать"}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            outputs = cli.write_report_outputs(
+                _minimal_report(),
+                output,
+                report_format="both",
+                administrators=(),
+                sheets_writer=lambda daily: write_report_to_sheets(
+                    daily, settings=settings, client=client
+                ),
+            )
+
+            self.assertTrue(output.exists())
+            self.assertEqual(outputs.xlsx_path, output)
+            self.assertFalse(outputs.sheets_written)
+            self.assertIn("Google недоступен", outputs.sheets_error or "")
+
+
+class MainFormatTests(unittest.TestCase):
+    def test_sheets_only_success_returns_0(self) -> None:
+        seen: list[str] = []
+
+        def builder(company_id, work_date, **kwargs):
+            seen.append(kwargs["report_format"])
+            return cli.BranchResult(
+                company_id=company_id,
+                output=None,
+                daily=None,
+                sheets_written=True,
+            )
+
+        code, stdout, stderr = _run_main(
+            ["--company", "78021", "--format", "sheets"], builder
+        )
+
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertEqual(seen, ["sheets"])
+        self.assertIn("78021 — Google Таблицы", stdout)
+        self.assertIn("Ошибок нет.", stdout)
+        self.assertNotIn("Ошибка", stderr)
+
+    def test_sheets_only_error_returns_4(self) -> None:
+        def builder(company_id, work_date, **kwargs):
+            raise cli.BranchSheetsError("нет доступа к таблице")
+
+        code, stdout, stderr = _run_main(
+            ["--company", "78021", "--format", "sheets"], builder
+        )
+
+        self.assertEqual(code, cli.EXIT_SHEETS)
+        self.assertIn("создано 0 из 1", stdout)
+        self.assertIn("Ошибки Google Таблиц", stdout)
+        self.assertIn("нет доступа к таблице", stdout)
+        self.assertIn("Ошибка Google Таблиц по филиалу 78021", stderr)
+
+    def test_both_with_google_error_keeps_xlsx_exit_code(self) -> None:
+        seen: list[str] = []
+
+        def builder(company_id, work_date, **kwargs):
+            seen.append(kwargs["report_format"])
+            return cli.BranchResult(
+                company_id=company_id,
+                output=kwargs["output"],
+                daily=None,
+                sheets_error="Google недоступен",
+            )
+
+        code, stdout, _stderr = _run_main(
+            ["--company", "78021", "--format", "both"], builder
+        )
+
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertEqual(seen, ["both"])
+        self.assertIn("Отчёт_78021_", stdout)
+
+    def test_build_error_and_google_error_is_not_only_sheets(self) -> None:
+        def builder(company_id, work_date, **kwargs):
+            if company_id == "78021":
+                raise cli.BranchSheetsError("нет доступа к таблице")
+            raise cli.BranchReportError("данных нет")
+
+        code, stdout, _stderr = _run_main(
+            ["--company", "78021,99817", "--format", "sheets"], builder
+        )
+
+        self.assertEqual(code, cli.EXIT_FAILED)
+        self.assertIn("создано 0 из 2", stdout)
+        self.assertIn("Ошибки Google Таблиц", stdout)
+        self.assertIn("данных нет", stdout)
 
 
 if __name__ == "__main__":

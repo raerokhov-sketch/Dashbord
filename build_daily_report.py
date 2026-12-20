@@ -1,10 +1,16 @@
-"""Сборка ежедневных рабочих отчётов в XLSX. Только чтение YCLIENTS.
+"""Сборка ежедневных рабочих отчётов в XLSX и Google Таблицы (только чтение YCLIENTS).
 
 Запуск из корня проекта:
 
     .\\.venv\\Scripts\\python.exe build_daily_report.py --company 78021
     .\\.venv\\Scripts\\python.exe build_daily_report.py --company 78021,99817,183947,578943
     .\\.venv\\Scripts\\python.exe build_daily_report.py --date 2026-11-18 --admin adm-01
+    .\\.venv\\Scripts\\python.exe build_daily_report.py --company 578943 --format both
+
+Флаг --format: xlsx (по умолчанию, поведение прежнее), sheets (только Google
+Таблицы) или both (сначала XLSX, затем Google Таблицы). Ошибка Google не
+отменяет созданный XLSX и не меняет коды 0/1/2/3; код 4 возвращается, только
+если ошибка Google осталась единственной причиной неудачи (формат sheets).
 
 Один филиал — один XLSX: файлы не объединяются. По умолчанию имя
 «Отчёт_<филиал>_<ГГГГММДД>.xlsx» в корне проекта; для нескольких филиалов
@@ -35,7 +41,7 @@ import sys
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
@@ -60,6 +66,7 @@ from dashboard.daily_report import (  # noqa: E402
     DailyReportError,
     build_daily_report,
 )
+from dashboard.daily_report_sheets import write_report_to_sheets  # noqa: E402
 from dashboard.daily_report_xlsx import write_daily_report_xlsx  # noqa: E402
 from dashboard.daily_invite import (  # noqa: E402
     DailyInviteConfigError,
@@ -124,10 +131,21 @@ EXIT_OK = 0
 EXIT_PARTIAL = 1
 EXIT_USAGE = 2
 EXIT_FAILED = 3
+EXIT_SHEETS = 4
+REPORT_FORMATS = ("xlsx", "sheets", "both")
 
 
-def _print_summary(daily: DailyReport, output: Path) -> None:
-    print(f"Файл отчёта: {output}")
+def _print_summary(
+    daily: DailyReport,
+    output: Path | None,
+    *,
+    sheets_written: bool = False,
+    sheets_error: str | None = None,
+) -> None:
+    if output is None:
+        print("Файл отчёта: не создавался (формат sheets).")
+    else:
+        print(f"Файл отчёта: {output}")
     print(f"Выпуск: {daily.header.release_id} · задача {daily.header.task_id}")
     print(
         f"Администратор: {daily.header.admin_title} "
@@ -142,10 +160,27 @@ def _print_summary(daily: DailyReport, output: Path) -> None:
     print(f"Проблемных записей: {len(daily.problems)}")
     print(f"Окон и сценариев: {len(daily.windows)}")
     print(f"Строк «кого позвать»: {len(daily.calls)}")
+    if sheets_written:
+        print("Google Таблицы: листы «Сводка» и «Кого позвать» записаны.")
+    if sheets_error:
+        print(f"Google Таблицы: ошибка — {sheets_error}")
 
 
 class BranchReportError(Exception):
     """Отчёт по одному филиалу не собран: текст готов для сводки."""
+
+
+class BranchSheetsError(BranchReportError):
+    """Отчёт собран, но листы Google Таблиц не записаны (формат sheets)."""
+
+
+@dataclass(frozen=True)
+class ReportOutputs:
+    """Результат записи отчёта в выбранные форматы для одного филиала."""
+
+    xlsx_path: Path | None = None
+    sheets_written: bool = False
+    sheets_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -153,8 +188,10 @@ class BranchResult:
     """Успешно созданный отчёт одного филиала."""
 
     company_id: str
-    output: Path
-    daily: DailyReport
+    output: Path | None
+    daily: DailyReport | None
+    sheets_written: bool = False
+    sheets_error: str | None = None
 
 
 EXAMPLES = """примеры:
@@ -162,12 +199,19 @@ EXAMPLES = """примеры:
   build_daily_report.py --company 78021,99817,183947,578943
   build_daily_report.py --company 78021,99817 --date 2026-11-30 --output-dir reports
   build_daily_report.py --company 78021 --admin adm-01 --output report.xlsx
+  build_daily_report.py --company 578943 --format both
+
+форматы (--format):
+  xlsx   — только файл XLSX (по умолчанию);
+  sheets — только Google Таблицы (листы «Сводка» и «Кого позвать»);
+  both   — сначала XLSX, затем Google Таблицы; ошибка Google не отменяет файл.
 
 коды возврата:
   0 — отчёты созданы по всем филиалам;
   1 — часть филиалов с ошибкой, остальные отчёты созданы;
   2 — ошибка аргументов (нет валидных филиалов, недопустимые флаги);
-  3 — не создан ни один отчёт.
+  3 — не создан ни один отчёт;
+  4 — единственная ошибка — запись в Google Таблицы (формат sheets).
 """
 
 
@@ -255,6 +299,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Каталог для файлов «Отчёт_<филиал>_<ГГГГММДД>.xlsx». "
             "По умолчанию корень проекта; создаётся при отсутствии."
+        ),
+    )
+    parser.add_argument(
+        "--format",
+        choices=REPORT_FORMATS,
+        default="xlsx",
+        help=(
+            "куда записывать отчёт: xlsx — только файл (по умолчанию), "
+            "sheets — только Google Таблицы, both — сначала XLSX, затем "
+            "Google Таблицы. Ошибка Google не отменяет XLSX; код 4 — только "
+            "если ошибка Google единственная (формат sheets)."
         ),
     )
     parser.add_argument(
@@ -484,6 +539,59 @@ def _paused_pairs(
 
 
 
+def write_report_outputs(
+    daily: DailyReport,
+    output: Path,
+    *,
+    report_format: str = "xlsx",
+    administrators: Sequence[Any] | None = None,
+    sheets_settings: Mapping[str, Any] | None = None,
+    sheets_writer: Callable[[DailyReport], Any] | None = None,
+) -> ReportOutputs:
+    """Записать отчёт в выбранные форматы: xlsx, sheets или both.
+
+    Порядок при both строго такой: сначала XLSX, затем Google Таблицы. Ошибка
+    XLSX — это ошибка филиала (`BranchReportError`), как и раньше. Ошибка
+    Google при both не отменяет файл и возвращается в `sheets_error`; при
+    формате sheets она становится `BranchSheetsError` (код возврата 4).
+    """
+    if report_format not in REPORT_FORMATS:
+        raise ValueError(f"Неизвестный формат отчёта: {report_format!r}")
+    xlsx_path: Path | None = None
+    if report_format in ("xlsx", "both"):
+        try:
+            written = write_daily_report_xlsx(
+                daily, output, administrators=administrators
+            )
+        except Exception as exc:  # noqa: BLE001 - ошибка записи файла
+            raise BranchReportError(
+                f"{STAGE_FILES}: не удалось записать файл {output}: {exc}"
+            ) from exc
+        xlsx_path = Path(written)
+
+    sheets_written = False
+    sheets_error: str | None = None
+    if report_format in ("sheets", "both"):
+        try:
+            if sheets_writer is not None:
+                sheets_writer(daily)
+            else:
+                write_report_to_sheets(daily, settings=sheets_settings)
+            sheets_written = True
+        except Exception as exc:  # noqa: BLE001 - ошибка Google не отменяет XLSX
+            sheets_error = str(exc) or type(exc).__name__
+            if report_format == "sheets":
+                raise BranchSheetsError(
+                    f"{STAGE_FILES}: не удалось записать Google Таблицы: "
+                    f"{sheets_error}"
+                ) from exc
+    return ReportOutputs(
+        xlsx_path=xlsx_path,
+        sheets_written=sheets_written,
+        sheets_error=sheets_error,
+    )
+
+
 def _output_path(
     company_id: str,
     work_date: date,
@@ -510,15 +618,19 @@ def build_report_for_company(
     store: VisitHistoryStore,
     rules: Any,
     service_rules: dict,
+    report_format: str = "xlsx",
+    sheets_settings: Mapping[str, Any] | None = None,
+    sheets_writer: Callable[[DailyReport], Any] | None = None,
 ) -> BranchResult:
-    """Собрать и записать один XLSX по одному филиалу.
+    """Собрать отчёт по одному филиалу и записать в выбранные форматы.
 
     Даты и подбор — как на экране: `work_date` и `now` приходят из часов
     филиала, очередь собирает `dashboard/invite_queue.build_invite_queue` в
     режиме дня, пауза берётся из того же источника. Порядок этапов:
     «Обновляю историю» → «Загружаю расписание» → «Подбираю клиентов» →
     «Формирую файлы» → «Готово»; при ошибке следующий этап не запускается.
-    YCLIENTS только читается: записи не меняются, сообщения не отправляются.
+    `report_format` — xlsx (по умолчанию), sheets или both. YCLIENTS только
+    читается: записи не меняются, сообщения не отправляются.
     """
     try:
         registry = load_admin_registry(
@@ -676,17 +788,25 @@ def build_report_for_company(
         raise BranchReportError(f"отчёт не собран: {exc}") from exc
 
     _stage(company_id, STAGE_FILES)
-    try:
-        written = write_daily_report_xlsx(
-            daily, output, administrators=registry.active
-        )
-    except Exception as exc:  # noqa: BLE001 - ошибка записи файла
-        raise BranchReportError(
-            f"{STAGE_FILES}: не удалось записать файл {output}: {exc}"
-        ) from exc
+    outputs = write_report_outputs(
+        daily,
+        output,
+        report_format=report_format,
+        administrators=registry.active,
+        sheets_settings=sheets_settings,
+        sheets_writer=sheets_writer,
+    )
+    if outputs.sheets_written:
+        print(f"[{company_id}] Google Таблицы: листы записаны.")
+    if outputs.sheets_error:
+        _warn(company_id, f"Google Таблицы: {outputs.sheets_error}")
     _stage(company_id, STAGE_DONE)
     return BranchResult(
-        company_id=company_id, output=Path(written), daily=daily
+        company_id=company_id,
+        output=outputs.xlsx_path,
+        daily=daily,
+        sheets_written=outputs.sheets_written,
+        sheets_error=outputs.sheets_error,
     )
 
 
@@ -694,6 +814,7 @@ def _print_final_summary(
     company_ids: tuple[str, ...],
     created: list[BranchResult],
     errors: list[tuple[str, str]],
+    sheets_errors: Sequence[tuple[str, str]] = (),
 ) -> None:
     """Итоговая сводка: что создано и где ошибка.
 
@@ -707,13 +828,18 @@ def _print_final_summary(
     if created:
         print("Созданы:")
         for result in created:
-            print(f"  {result.company_id} — {result.output}")
+            target = result.output if result.output is not None else "Google Таблицы"
+            print(f"  {result.company_id} — {target}")
     if errors:
         print("Ошибки:")
         for company_id, reason in errors:
             print(f"  {company_id} — {reason}")
-    else:
+    elif not sheets_errors:
         print("Ошибок нет.")
+    if sheets_errors:
+        print("Ошибки Google Таблиц:")
+        for company_id, reason in sheets_errors:
+            print(f"  {company_id} — {reason}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -783,6 +909,7 @@ def main(argv: list[str] | None = None) -> int:
 
     created: list[BranchResult] = []
     errors: list[tuple[str, str]] = []
+    sheets_errors: list[tuple[str, str]] = []
     for company_id in company_ids:
         if configured and company_id not in configured:
             _warn(company_id, "филиал не указан в YCLIENTS_COMPANY_IDS.")
@@ -816,7 +943,15 @@ def main(argv: list[str] | None = None) -> int:
                 store=store,
                 rules=rules,
                 service_rules=service_rules,
+                report_format=args.format,
             )
+        except BranchSheetsError as exc:
+            sheets_errors.append((company_id, str(exc)))
+            print(
+                f"Ошибка Google Таблиц по филиалу {company_id}: {exc}",
+                file=sys.stderr,
+            )
+            continue
         except BranchReportError as exc:
             errors.append((company_id, str(exc)))
             print(f"Ошибка по филиалу {company_id}: {exc}", file=sys.stderr)
@@ -832,13 +967,22 @@ def main(argv: list[str] | None = None) -> int:
             continue
         created.append(result)
         print(f"=== Филиал {company_id} ===")
-        _print_summary(result.daily, result.output)
+        _print_summary(
+            result.daily,
+            result.output,
+            sheets_written=result.sheets_written,
+            sheets_error=result.sheets_error,
+        )
 
-    _print_final_summary(company_ids, created, errors)
+    _print_final_summary(company_ids, created, errors, sheets_errors)
     if not created:
+        if sheets_errors and not errors:
+            return EXIT_SHEETS
         return EXIT_FAILED
     if errors:
         return EXIT_PARTIAL
+    if sheets_errors:
+        return EXIT_SHEETS
     return EXIT_OK
 
 
