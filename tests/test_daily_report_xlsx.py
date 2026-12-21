@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -15,11 +16,15 @@ from dashboard.analytics import Appointment
 from dashboard.daily_report import (
     CALL_ADMIN_COLUMNS,
     CALL_TECHNICAL_COLUMNS,
+    GanttRow,
+    NO_DATA,
     build_daily_report,
     call_sheet_header,
 )
 from dashboard.daily_report_xlsx import (
     CALL_SHEET,
+    PROBLEM_COLOR,
+    SUMMARY_COLUMN_WIDTHS,
     SUMMARY_SHEET,
     write_daily_report_xlsx,
 )
@@ -315,6 +320,12 @@ class WorkbookStructureTests(unittest.TestCase):
         self.assertIn("Иванова Мария", text)
         self.assertIn("18.11.2026", text)
         self.assertNotIn("Дата работы", self._call_values())
+        # B2:B5 — без переноса, чтобы строки шапки были одной высоты.
+        for row in range(2, 6):
+            self.assertFalse(
+                summary.cell(row=row, column=2).alignment.wrap_text,
+                f"B{row}: перенос текста должен быть отключён",
+            )
 
     def test_revenue_block_has_three_days_and_no_forecast_value(self) -> None:
         summary = self.workbook[SUMMARY_SHEET]
@@ -338,15 +349,108 @@ class WorkbookStructureTests(unittest.TestCase):
             if cell.value
         )
         self.assertIn("Проблемные записи", text)
-        self.assertIn("Окошки", text)
+        self.assertIn("Переносы", text)
         self.assertIn("Предварительный", text)
+        # Свободные окна без действия в отчёт не попадают.
+        self.assertNotIn("Рекомендации нет", text)
+        self.assertNotIn("Сценарий переноса есть ниже", text)
 
     def test_chart_is_attached_to_summary(self) -> None:
         charts = getattr(self.workbook[SUMMARY_SHEET], "_charts", [])
         self.assertEqual(len(charts), 1)
-        chart = charts[0]
-        self.assertEqual(chart.type, "bar")
-        self.assertEqual(chart.grouping, "stacked")
+        load_chart = charts[0]
+        self.assertEqual(load_chart.type, "col")
+        self.assertEqual(len(load_chart.series), 1)
+        # Источник данных — скрытые столбцы: без этого Excel не рисует диаграмму.
+        self.assertFalse(load_chart.visible_cells_only)
+
+    def test_summary_column_widths_are_applied(self) -> None:
+        summary = self.workbook[SUMMARY_SHEET]
+        for letter, width in SUMMARY_COLUMN_WIDTHS.items():
+            self.assertEqual(
+                summary.column_dimensions[letter].width,
+                width,
+                f"Ширина столбца {letter}",
+            )
+        self.assertEqual(summary.freeze_panes, "A6")
+
+    def test_notes_are_merged_across_summary(self) -> None:
+        summary = self.workbook[SUMMARY_SHEET]
+        merged = {str(item) for item in summary.merged_cells.ranges}
+        note_row = next(
+            cell.row
+            for cell in summary["A"]
+            if isinstance(cell.value, str)
+            and cell.value.startswith("Дата работы, салон")
+        )
+        self.assertIn(f"A{note_row}:J{note_row}", merged)
+
+    def test_master_load_table_is_hidden(self) -> None:
+        summary = self.workbook[SUMMARY_SHEET]
+        rows = list(summary.iter_rows(values_only=True))
+        header_index = next(
+            index
+            for index, row in enumerate(rows)
+            if row and row[0] == "Мастер" and row[1] == "Смена подтверждена"
+        )
+        header_row = header_index + 1
+        self.assertTrue(summary.row_dimensions[header_row].hidden)
+        self.assertTrue(summary.row_dimensions[header_row + 1].hidden)
+
+    def test_problem_block_is_red(self) -> None:
+        summary = self.workbook[SUMMARY_SHEET]
+        title = next(
+            cell
+            for cell in summary["A"]
+            if isinstance(cell.value, str)
+            and cell.value.startswith("3. Проблемные записи")
+        )
+        self.assertTrue(str(title.font.color.rgb).endswith(PROBLEM_COLOR))
+        header = summary.cell(row=title.row + 1, column=1)
+        self.assertTrue(str(header.fill.fgColor.rgb).endswith(PROBLEM_COLOR))
+
+    def test_unknown_shift_shows_no_data_instead_of_zero(self) -> None:
+        report = _report()
+        unknown = GanttRow(
+            day=DAY,
+            staff_id="99",
+            staff_name="Борис",
+            cells=(),
+            shift_known=False,
+        )
+        report = replace(report, gantt=(*report.gantt, unknown))
+        path = Path(self._temp.name) / "unknown_shift.xlsx"
+        write_daily_report_xlsx(report, path, administrators=(ADMIN,))
+        summary = load_workbook(path)[SUMMARY_SHEET]
+        rows = list(summary.iter_rows(values_only=True))
+        header_index = next(
+            index
+            for index, row in enumerate(rows)
+            if row and row[0] == "Мастер" and "Смена подтверждена" in row
+        )
+        header = list(rows[header_index])
+        data = {
+            row[0]: row
+            for row in rows[header_index + 1: header_index + 3]
+            if row
+        }
+        load_cell = data["Борис"][header.index("Загрузка")]
+        minutes_cell = data["Борис"][header.index("Минуты")]
+        self.assertEqual(load_cell, NO_DATA)
+        self.assertEqual(
+            minutes_cell,
+            f"доступно {NO_DATA}, занято {NO_DATA}, свободно {NO_DATA}",
+        )
+        text = " ".join(
+            str(value) for row in rows for value in row if value is not None
+        )
+        self.assertIn("Без данных о загрузке", text)
+        # В диаграмме только мастер в смене: одна строка данных (строка 2).
+        charts = getattr(summary, "_charts", [])
+        self.assertEqual(len(charts), 1)
+        series = charts[0].series[0]
+        self.assertTrue(series.val.numRef.f.endswith("$2"), series.val.numRef.f)
+        self.assertTrue(series.cat.numRef.f.endswith("$2"), series.cat.numRef.f)
 
     def test_technical_columns_are_hidden(self) -> None:
         calls = self._call_sheet()
