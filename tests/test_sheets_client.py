@@ -96,6 +96,9 @@ class ValuesResource:
     def append(self, **kwargs):
         return self._recorder.request("values.append", **kwargs)
 
+    def clear(self, **kwargs):
+        return self._recorder.request("values.clear", **kwargs)
+
     def update(self, **kwargs):
         return self._recorder.request("values.update", **kwargs)
 
@@ -263,6 +266,24 @@ class ClientReadWriteTests(unittest.TestCase):
         client.write_values("Журнал", "A1", [["1"]], value_input_option="RAW")
 
         self.assertEqual(recorder.last("values.update")["valueInputOption"], "RAW")
+
+    def test_clear_values_uses_quoted_range(self) -> None:
+        recorder = Recorder()
+        recorder.queue(
+            "values.clear",
+            {
+                "spreadsheetId": "spreadsheet-test",
+                "clearedRange": "'Кого позвать'!A1:J10",
+            },
+        )
+        client, _ = make_client(recorder)
+
+        answer = client.clear_values("Кого позвать", "A1:J10")
+
+        kwargs = recorder.last("values.clear")
+        self.assertEqual(kwargs["spreadsheetId"], "spreadsheet-test")
+        self.assertEqual(kwargs["range"], "'Кого позвать'!A1:J10")
+        self.assertEqual(answer["clearedRange"], "'Кого позвать'!A1:J10")
 
 
 class ClientSheetOperationTests(unittest.TestCase):

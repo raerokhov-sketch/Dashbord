@@ -36,6 +36,7 @@ class SheetsClient(Protocol):
 
     def list_sheets(self) -> list[str]: ...
     def read_values(self, sheet: str, range_a1: str) -> list[list[str]]: ...
+    def clear_values(self, sheet: str, range_a1: str) -> dict[str, Any]: ...
     def append_rows(self, sheet: str, rows: Sequence[Sequence[str]]) -> str: ...
     def update_values(
         self, sheet: str, range_a1: str, values: Sequence[Sequence[str]]
@@ -134,6 +135,158 @@ def _dimension_request(
             "fields": name,
         }
     }
+
+
+def build_repeat_cell_request(
+    sheet_id: int,
+    *,
+    start_row: int,
+    end_row: int,
+    start_column: int,
+    end_column: int,
+    cell_format: Mapping[str, Any],
+    fields: str,
+) -> dict[str, Any]:
+    """`repeatCell`: применить формат к прямоугольнику ячеек."""
+    return {
+        "repeatCell": {
+            "range": {
+                "sheetId": int(sheet_id),
+                "startRowIndex": int(start_row),
+                "endRowIndex": int(end_row),
+                "startColumnIndex": int(start_column),
+                "endColumnIndex": int(end_column),
+            },
+            "cell": {"userEnteredFormat": dict(cell_format)},
+            "fields": str(fields),
+        }
+    }
+
+
+def build_basic_filter_request(
+    sheet_id: int,
+    *,
+    start_row: int,
+    end_row: int,
+    start_column: int,
+    end_column: int,
+) -> dict[str, Any]:
+    """`setBasicFilter` на блок скрипта (заменяет прежний фильтр листа)."""
+    return {
+        "setBasicFilter": {
+            "filter": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": int(start_row),
+                    "endRowIndex": int(end_row),
+                    "startColumnIndex": int(start_column),
+                    "endColumnIndex": int(end_column),
+                }
+            }
+        }
+    }
+
+
+def sheet_properties(sheet: Mapping[str, Any]) -> dict[str, Any]:
+    """`properties` листа из ответа `spreadsheets.get`."""
+    props = sheet.get("properties") if isinstance(sheet, Mapping) else None
+    return dict(props) if isinstance(props, Mapping) else {}
+
+
+def legacy_layout_summary(sheets: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Понятный список разметки импорта XLSX на листах (для подтверждения)."""
+    lines: list[str] = []
+    for sheet in sheets:
+        props = sheet_properties(sheet)
+        title = str(props.get("title") or "")
+        merges = sheet.get("merges") or []
+        if merges:
+            rows = sorted(
+                {
+                    f"{int(item.get('startRowIndex', 0)) + 1}–"
+                    f"{int(item.get('endRowIndex', 0))}"
+                    for item in merges
+                    if isinstance(item, Mapping)
+                }
+            )
+            lines.append(
+                f"лист «{title}»: объединения ячеек — {len(merges)} шт. "
+                f"(строки {', '.join(rows)})"
+            )
+        if sheet.get("basicFilter"):
+            rng = (sheet.get("basicFilter") or {}).get("range") or {}
+            lines.append(
+                f"лист «{title}»: basicFilter — строки "
+                f"{int(rng.get('startRowIndex', 0)) + 1}–{int(rng.get('endRowIndex', 0))}, "
+                f"столбцы {int(rng.get('startColumnIndex', 0)) + 1}–"
+                f"{int(rng.get('endColumnIndex', 0))}"
+            )
+        groups = sheet.get("rowGroups") or []
+        if groups:
+            lines.append(f"лист «{title}»: rowGroups — {len(groups)} шт.")
+        for chart in sheet.get("charts") or []:
+            spec = chart.get("spec") or {}
+            lines.append(
+                f"лист «{title}»: диаграмма {chart.get('chartId')} "
+                f"«{spec.get('title', '')}»"
+            )
+    return lines
+
+
+def build_legacy_cleanup_requests(
+    sheets: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Запросы `batchUpdate` для снятия разметки импорта XLSX.
+
+    Возвращает только то, что реально есть на листах: повторный вызов после
+    очистки даёт пустой список (идемпотентно).
+    """
+    requests: list[dict[str, Any]] = []
+    for sheet in sheets:
+        props = sheet_properties(sheet)
+        sheet_id = props.get("sheetId")
+        if sheet_id is None:
+            continue
+        grid = props.get("gridProperties") or {}
+        rows = int(grid.get("rowCount") or 0)
+        columns = int(grid.get("columnCount") or 0)
+        if sheet.get("merges") and rows > 0 and columns > 0:
+            requests.append(
+                {
+                    "unmergeCells": {
+                        "range": {
+                            "sheetId": int(sheet_id),
+                            "startRowIndex": 0,
+                            "endRowIndex": rows,
+                            "startColumnIndex": 0,
+                            "endColumnIndex": columns,
+                        }
+                    }
+                }
+            )
+        if sheet.get("basicFilter"):
+            requests.append({"clearBasicFilter": {"sheetId": int(sheet_id)}})
+        for group in sheet.get("rowGroups") or []:
+            rng = group.get("range") or {}
+            requests.append(
+                {
+                    "deleteDimensionGroup": {
+                        "range": {
+                            "sheetId": int(sheet_id),
+                            "dimension": "ROWS",
+                            "startIndex": int(rng.get("startIndex", 0)),
+                            "endIndex": int(rng.get("endIndex", 0)),
+                        }
+                    }
+                }
+            )
+        for chart in sheet.get("charts") or []:
+            chart_id = chart.get("chartId")
+            if chart_id is not None:
+                requests.append(
+                    {"deleteEmbeddedObject": {"objectId": int(chart_id)}}
+                )
+    return requests
 
 
 def build_layout_requests(
@@ -316,6 +469,22 @@ class GoogleSheetsClient:
             if isinstance(row, list)
         ]
 
+    def clear_values(self, sheet: str, range_a1: str) -> dict[str, Any]:
+        """Очистить значения диапазона; оформление листа не меняется.
+
+        Используется для идемпотентной перезаписи листа: сначала clear
+        диапазона, которым владеет скрипт, затем `update` с A1. Возвращает
+        ответ API (`clearedRange` и т.п.) для вывода в лог.
+        """
+        target = a1_range(sheet, range_a1)
+        payload = self._execute(
+            lambda: self.service.spreadsheets()
+            .values()
+            .clear(spreadsheetId=self._spreadsheet_id, range=target)
+            .execute()
+        )
+        return payload if isinstance(payload, dict) else {}
+
     def append_rows(self, sheet: str, rows: Sequence[Sequence[str]]) -> str:
         target = a1_range(sheet, "A1")
         payload = self._execute(
@@ -410,6 +579,21 @@ class GoogleSheetsClient:
         )
         return payload if isinstance(payload, dict) else {}
 
+    def spreadsheet_sheets(self) -> list[dict[str, Any]]:
+        """Листы таблицы с разметкой: `properties`, `charts`, `merges`,
+        `basicFilter`, `rowGroups`. Нужно для идемпотентных графиков и снятия
+        разметки импорта XLSX (значения ячеек не читаются)."""
+        payload = self._execute(
+            lambda: self.service.spreadsheets()
+            .get(spreadsheetId=self._spreadsheet_id)
+            .execute()
+        )
+        if not isinstance(payload, dict):
+            return []
+        return [
+            item for item in payload.get("sheets", []) if isinstance(item, dict)
+        ]
+
     def sheet_entries(self) -> list[dict[str, Any]]:
         """Свойства листов таблицы: `sheetId` и `title`."""
         payload = self._execute(
@@ -448,6 +632,7 @@ class GoogleSheetsClient:
         index: int | None = None,
         rows: int = 1000,
         columns: int = 26,
+        hidden: bool = False,
     ) -> int:
         """Создать лист и вернуть его `sheetId`."""
         title = str(sheet or "").strip()
@@ -462,6 +647,8 @@ class GoogleSheetsClient:
                 "columnCount": int(columns),
             },
         }
+        if hidden:
+            properties["hidden"] = True
         if index is not None:
             if int(index) < 0:
                 raise ValueError("Позиция листа не может быть отрицательной.")
@@ -479,13 +666,20 @@ class GoogleSheetsClient:
         return sheet_id
 
     def ensure_sheet(
-        self, sheet: str, *, rows: int = 1000, columns: int = 26
+        self,
+        sheet: str,
+        *,
+        rows: int = 1000,
+        columns: int = 26,
+        hidden: bool = False,
     ) -> int:
         """`sheetId` существующего листа или создание нового."""
         try:
             return self.sheet_id(sheet)
         except SheetNotFoundError:
-            return self.create_sheet(sheet, rows=rows, columns=columns)
+            return self.create_sheet(
+                sheet, rows=rows, columns=columns, hidden=hidden
+            )
 
     def write_values(
         self,
@@ -494,10 +688,13 @@ class GoogleSheetsClient:
         values: Sequence[Sequence[str]],
         *,
         value_input_option: str = "USER_ENTERED",
-    ) -> None:
-        """Запись значений; по умолчанию `USER_ENTERED` (ссылки и форматы)."""
+    ) -> dict[str, Any]:
+        """Запись значений; по умолчанию `USER_ENTERED` (ссылки и форматы).
+
+        Возвращает ответ API (`updatedRange`, `updatedRows` и т.п.).
+        """
         target = a1_range(sheet, range_a1)
-        self._execute(
+        payload = self._execute(
             lambda: self.service.spreadsheets()
             .values()
             .update(
@@ -508,6 +705,7 @@ class GoogleSheetsClient:
             )
             .execute()
         )
+        return payload if isinstance(payload, dict) else {}
 
     def apply_layout(
         self,
