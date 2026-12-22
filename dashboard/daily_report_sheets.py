@@ -347,9 +347,6 @@ def write_daily_report_sheets(
     calls_grid = _apply_sql_marks(calls_grid, headers, db_marks)
     _write_sheet(client, calls_name, existing_calls, calls_grid, log=emit)
 
-    _apply_sheet_format(client, summary_name, calls_name, log=emit)
-    _sync_charts(client, log=emit)
-
 
 def _read_sheet(client: Any, sheet: str) -> list[list[str]]:
     rows = client.read_values(sheet, SHEET_READ_RANGE)

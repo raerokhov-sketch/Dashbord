@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any
 
+import pytest
+
+from dashboard import contact_log
 from dashboard.admin_registry import Administrator
+from dashboard.contact_log import ContactLogStore, default_contact_log_path
 from dashboard.daily_report import (
     CallRow,
     DailyReport,
@@ -176,12 +182,33 @@ def _label_value(grid: list[list[str]], label: str) -> str:
     raise AssertionError(f"Поле шапки не найдено: {label!r}")
 
 
-class SheetCompositionTests(unittest.TestCase):
+@pytest.fixture(autouse=True)
+def isolated_default_contact_log(tmp_path, monkeypatch):
+    """Путь базы по умолчанию на время теста — временный файл в `tmp_path`."""
+    target = tmp_path / "contact_log.sqlite3"
+    monkeypatch.setattr(contact_log, "default_contact_log_path", lambda: target)
+    return target
+
+
+class TemporaryStoreTestCase(unittest.TestCase):
+    """Отметки пишутся только во временную БД теста, не в dashboard/.data."""
+
+    def setUp(self) -> None:
+        self._temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary_directory.cleanup)
+        self.contact_store = ContactLogStore(
+            Path(self._temporary_directory.name) / "contact_log.sqlite3"
+        )
+
+
+class SheetCompositionTests(TemporaryStoreTestCase):
     def test_creates_both_sheets(self) -> None:
         client = FakeSheetsClient()
 
         write_daily_report_sheets(
-            _minimal_report(calls=(_call(),)), client=client
+            _minimal_report(calls=(_call(),)),
+            client=client,
+            contact_store=self.contact_store,
         )
 
         self.assertEqual(client.created, [SUMMARY_SHEET, CALL_SHEET])
@@ -195,7 +222,9 @@ class SheetCompositionTests(unittest.TestCase):
         client = FakeSheetsClient()
         report = _minimal_report(calls=(_call(),))
 
-        write_daily_report_sheets(report, client=client)
+        write_daily_report_sheets(
+            report, client=client, contact_store=self.contact_store
+        )
 
         grid = client.sheets[SUMMARY_SHEET]
         self.assertEqual(grid[0][0], SUMMARY_TITLE)
@@ -219,7 +248,9 @@ class SheetCompositionTests(unittest.TestCase):
         client = FakeSheetsClient()
         report = _minimal_report(calls=(_call(),))
 
-        write_daily_report_sheets(report, client=client)
+        write_daily_report_sheets(
+            report, client=client, contact_store=self.contact_store
+        )
 
         grid = client.sheets[CALL_SHEET]
         headers = list(call_sheet_header())
@@ -256,11 +287,13 @@ class SheetCompositionTests(unittest.TestCase):
         self.assertEqual(len(headers), 26)
 
 
-class RepeatRunTests(unittest.TestCase):
+class RepeatRunTests(TemporaryStoreTestCase):
     def test_same_release_overwrites_without_duplicates(self) -> None:
         client = FakeSheetsClient()
         report = _minimal_report(calls=(_call(),))
-        write_daily_report_sheets(report, client=client)
+        write_daily_report_sheets(
+            report, client=client, contact_store=self.contact_store
+        )
 
         headers = list(call_sheet_header())
         grid = client.sheets[CALL_SHEET]
@@ -273,7 +306,9 @@ class RepeatRunTests(unittest.TestCase):
         grid[data_index][admin_comment] = "перезвонил"
         grid[data_index][client_cell] = "испорчено"
 
-        write_daily_report_sheets(report, client=client)
+        write_daily_report_sheets(
+            report, client=client, contact_store=self.contact_store
+        )
 
         grid = client.sheets[CALL_SHEET]
         self.assertEqual(
@@ -304,8 +339,12 @@ class RepeatRunTests(unittest.TestCase):
             calls=(_call(row_no=1, mark_key="mk-2", name="Борис"),),
         )
 
-        write_daily_report_sheets(first, client=client)
-        write_daily_report_sheets(second, client=client)
+        write_daily_report_sheets(
+            first, client=client, contact_store=self.contact_store
+        )
+        write_daily_report_sheets(
+            second, client=client, contact_store=self.contact_store
+        )
 
         headers = list(call_sheet_header())
         summary = client.sheets[SUMMARY_SHEET]
@@ -343,11 +382,15 @@ class RepeatRunTests(unittest.TestCase):
             )
         )
 
-        write_daily_report_sheets(report, client=client)
+        write_daily_report_sheets(
+            report, client=client, contact_store=self.contact_store
+        )
         first_summary = [list(row) for row in client.sheets[SUMMARY_SHEET]]
         first_calls = [list(row) for row in client.sheets[CALL_SHEET]]
 
-        write_daily_report_sheets(report, client=client)
+        write_daily_report_sheets(
+            report, client=client, contact_store=self.contact_store
+        )
 
         self.assertEqual(client.sheets[SUMMARY_SHEET], first_summary)
         self.assertEqual(client.sheets[CALL_SHEET], first_calls)
@@ -356,7 +399,9 @@ class RepeatRunTests(unittest.TestCase):
         client = FakeSheetsClient()
 
         write_daily_report_sheets(
-            _minimal_report(calls=(_call(),)), client=client
+            _minimal_report(calls=(_call(),)),
+            client=client,
+            contact_store=self.contact_store,
         )
 
         self.assertEqual(
@@ -377,7 +422,9 @@ class RepeatRunTests(unittest.TestCase):
     def test_manual_marks_are_transferred_by_client_key(self) -> None:
         client = FakeSheetsClient()
         first = _minimal_report(calls=(_call(row_no=1, mark_key="mk-old"),))
-        write_daily_report_sheets(first, client=client)
+        write_daily_report_sheets(
+            first, client=client, contact_store=self.contact_store
+        )
 
         headers = list(call_sheet_header())
         grid = client.sheets[CALL_SHEET]
@@ -389,7 +436,9 @@ class RepeatRunTests(unittest.TestCase):
         # Тот же клиент, но у строки сменился mark_key (другое окно).
         second = _minimal_report(calls=(_call(row_no=1, mark_key="mk-new"),))
 
-        write_daily_report_sheets(second, client=client)
+        write_daily_report_sheets(
+            second, client=client, contact_store=self.contact_store
+        )
 
         grid = client.sheets[CALL_SHEET]
         header_index = _find_row_index(grid, headers)
@@ -407,7 +456,9 @@ class RepeatRunTests(unittest.TestCase):
         client = FakeSheetsClient({"Журнал": log_rows})
 
         write_daily_report_sheets(
-            _minimal_report(calls=(_call(),)), client=client
+            _minimal_report(calls=(_call(),)),
+            client=client,
+            contact_store=self.contact_store,
         )
 
         self.assertEqual(
@@ -445,7 +496,9 @@ class RepeatRunTests(unittest.TestCase):
         )
 
         write_daily_report_sheets(
-            _minimal_report(calls=(_call(),)), client=client
+            _minimal_report(calls=(_call(),)),
+            client=client,
+            contact_store=self.contact_store,
         )
 
         summary = client.sheets[SUMMARY_SHEET]
@@ -477,6 +530,7 @@ class RepeatRunTests(unittest.TestCase):
         write_daily_report_sheets(
             _minimal_report(calls=(_call(),)),
             client=client,
+            contact_store=self.contact_store,
             log=messages.append,
         )
 
@@ -494,7 +548,9 @@ class RepeatRunTests(unittest.TestCase):
         )
 
         write_daily_report_sheets(
-            _minimal_report(calls=(_call(),)), client=client
+            _minimal_report(calls=(_call(),)),
+            client=client,
+            contact_store=self.contact_store,
         )
 
         ranges = [
@@ -504,6 +560,30 @@ class RepeatRunTests(unittest.TestCase):
         ]
         self.assertEqual(len(ranges), 1)
         self.assertTrue(ranges[0].startswith("A1:AE"), ranges[0])
+
+
+class WorkingDatabaseIsolationTests(unittest.TestCase):
+    """Рабочая база `dashboard/.data/contact_log.sqlite3` тестами не меняется."""
+
+    def _working_db_state(self) -> tuple[int, int] | None:
+        path = default_contact_log_path()
+        if not path.exists():
+            return None
+        stat = path.stat()
+        return (stat.st_size, stat.st_mtime_ns)
+
+    def test_write_without_explicit_store_does_not_touch_working_database(
+        self,
+    ) -> None:
+        before = self._working_db_state()
+        client = FakeSheetsClient()
+
+        write_daily_report_sheets(
+            _minimal_report(calls=(_call(),)), client=client
+        )
+
+        self.assertTrue(client.sheets.get(CALL_SHEET))
+        self.assertEqual(self._working_db_state(), before)
 
 
 class SettingsTests(unittest.TestCase):
