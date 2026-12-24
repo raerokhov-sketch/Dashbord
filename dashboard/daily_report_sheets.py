@@ -37,6 +37,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -191,6 +192,9 @@ _DB_TO_SHEET_CONTACT = {
     "call": "звонок",
     "whatsapp_telegram": "WhatsApp",
 }
+
+# Коды `contact_marks.contact_status`, которые ставит администратор в листе.
+CONTACT_STATUSES = frozenset(_SHEET_TO_DB_CONTACT.values())
 _SHEET_DATE_FORMATS = (
     "%d.%m.%Y %H:%M",
     "%d.%m.%Y",
@@ -757,6 +761,16 @@ def _call_block(report: DailyReport) -> list[list[str]]:
     return rows
 
 
+def _call_sheet_rows(report: DailyReport) -> list[list[str]]:
+    """Строки листа «Кого позвать» для суточного цикла: данные без шапки."""
+    headers = list(call_sheet_header())
+    rows: list[list[str]] = []
+    for item in report.calls:
+        values = call_row_values(report, item)
+        rows.append([_cell(values.get(name)) for name in headers])
+    return rows
+
+
 # --- блоки листа: разбор, замена, сохранение полей администратора ---------
 
 
@@ -1176,5 +1190,599 @@ def _chart_requests(
             }
         )
     return requests
+
+# --- суточный цикл: лист → SQLite → (история, отчёт) → лист ----------------
+
+# Данные строки листа, которые переносятся в `contact_marks` вместе с отметкой.
+_ROW_FIELDS = (
+    ("client_name", "Клиент"),
+    ("phone", "Телефон"),
+    ("staff_name", "Мастер"),
+    ("category", "Категория"),
+    ("window_text", "Окно"),
+    ("release_id", "release_id"),
+    ("task_id", "task_id"),
+    ("window_start", "window_start"),
+    ("staff_id", "staff_id"),
+    ("company_id", "company_id"),
+    ("category_code", "category_code"),
+)
+
+# `release_id` выпуска: «DR-<филиал>-<ГГГГММДД>-<номер>».
+_RELEASE_DATE_RE = re.compile(r"^DR-(\d+)-(\d{8})-")
+
+
+@dataclass(frozen=True)
+class SheetMarksSync:
+    """Итог шагов 1–2 суточного цикла: лист прочитан, отметки сохранены."""
+
+    company_id: str
+    sheet: str
+    rows_read: int
+    marks_read: int
+    marks_stored: int
+
+
+@dataclass(frozen=True)
+class SheetRewritePlan:
+    """Итог шага 5: что очищено и что записано в лист «Кого позвать»."""
+
+    company_id: str
+    sheet: str
+    clear_range: str | None
+    write_range: str
+    rows_to_clear: int
+    rows_to_write: int
+    marks_read: int
+    marks_stored: int
+    dry_run: bool
+    reset_sheet: bool = False
+
+
+def _call_sheet_layout(
+    rows: Sequence[Sequence[str]], headers: Sequence[str]
+) -> str:
+    """Раскладка листа «Кого позвать»: empty, flat, blocks или unknown.
+
+    `flat` — шапка в строке 1 и данные с A2 (формат суточного цикла);
+    `blocks` — прежний формат блоков выпуска; `unknown` — шапка не распознана,
+    и менять такой лист нельзя.
+    """
+    if not rows:
+        return "empty"
+    width = len(headers)
+    first = list(rows[0])[:width] + [""] * max(0, width - len(rows[0]))
+    if first[:width] == list(headers):
+        return "flat"
+    for block in _split_blocks(rows):
+        if _call_header_index(block, headers) is not None:
+            return "blocks"
+    return "unknown"
+
+
+def _call_data_rows(
+    rows: Sequence[Sequence[str]], headers: Sequence[str]
+) -> list[Sequence[str]]:
+    """Строки данных листа: плоский формат или блоки выпусков (по порядку)."""
+    layout = _call_sheet_layout(rows, headers)
+    if layout == "empty":
+        return []
+    if layout == "flat":
+        return list(rows[1:])
+    if layout == "unknown":
+        raise DailyReportSheetsError(
+            "лист «Кого позвать»: шапка не распознана — в строке 1 нет "
+            "столбцов отчёта и нет блоков выпуска. Лист не изменён."
+        )
+    collected: list[tuple[str, Sequence[Sequence[str]]]] = []
+    for block in _split_blocks(rows):
+        header_index = _call_header_index(block, headers)
+        if header_index is None:
+            continue
+        formed = ""
+        for row in block:
+            if len(row) >= 2 and str(row[0]).strip() == "Сформирован":
+                formed = str(row[1]).strip()
+        collected.append((formed, block[header_index + 1 :]))
+    data: list[Sequence[str]] = []
+    for _formed, block_rows in sorted(collected, key=lambda item: item[0]):
+        data.extend(block_rows)
+    return data
+
+
+def _call_header_row(
+    rows: Sequence[Sequence[str]], headers: Sequence[str]
+) -> list[str] | None:
+    """Фактическая строка шапки листа: строка 1 (flat) или шапка блока."""
+    layout = _call_sheet_layout(rows, headers)
+    if layout == "flat":
+        return list(rows[0])
+    if layout != "blocks":
+        return None
+    for block in _split_blocks(rows):
+        header_index = _call_header_index(block, headers)
+        if header_index is not None:
+            return list(block[header_index])
+    return None
+
+
+def _marks_by_key(
+    rows: Sequence[Sequence[str]], headers: Sequence[str]
+) -> dict[str, dict[str, str]]:
+    """Отметки администратора из листа по `mark_key`.
+
+    Пустые ячейки не попадают в результат, поэтому не затирают сохранённые.
+    Отметка без `mark_key` или `client_key` — ошибка: иначе её нельзя записать
+    в SQLite, а очистка листа уничтожила бы правку администратора.
+    """
+    layout = _call_sheet_layout(rows, headers)
+    if layout == "empty":
+        return {}
+    header_row = _call_header_row(rows, headers)
+    if header_row is None:
+        # Шапка с недостающими столбцами: в строке 1 есть известные заголовки
+        # отчёта, но полного совпадения нет (например, удалён `mark_key`).
+        candidate = list(rows[0]) if rows else []
+        if not (set(candidate) & set(headers)):
+            raise DailyReportSheetsError(
+                "лист «Кого позвать»: шапка не распознана — в строке 1 нет "
+                "столбцов отчёта и нет блоков выпуска. Лист не изменён."
+            )
+        header_row = candidate
+    for name in ("mark_key", "client_key"):
+        if name not in header_row:
+            raise DailyReportSheetsError(
+                f"в листе «{CALL_SHEET}» нет столбца «{name}»: отметки нельзя "
+                "сопоставить с клиентом. Лист не изменён."
+            )
+    missing = [name for name in CALL_ADMIN_COLUMNS if name not in header_row]
+    if missing:
+        raise DailyReportSheetsError(
+            "в листе «Кого позвать» нет столбцов отметок: "
+            + ", ".join(missing)
+            + ". Лист не изменён."
+        )
+    index = {name: header_row.index(name) for name in header_row}
+    width = len(header_row)
+    marks: dict[str, dict[str, str]] = {}
+    data: list[Sequence[str]] = (
+        list(rows[1:])
+        if layout in ("flat", "unknown")
+        else _call_data_rows(rows, headers)
+    )
+    for row_no, row in enumerate(data, start=1):
+        cells = list(row)[:width] + [""] * max(0, width - len(row))
+        values = {name: cells[index[name]].strip() for name in CALL_ADMIN_COLUMNS}
+        if not any(values.values()):
+            continue
+        key = cells[index["mark_key"]].strip()
+        if not key:
+            raise DailyReportSheetsError(
+                f"в листе «Кого позвать» есть отметка без mark_key "
+                f"(строка данных {row_no}). Лист не изменён."
+            )
+        client_key = cells[index["client_key"]].strip()
+        if not client_key:
+            raise DailyReportSheetsError(
+                f"в листе «Кого позвать» есть отметка без client_key "
+                f"(строка данных {row_no}, mark_key {key}). Лист не изменён."
+            )
+        entry = marks.setdefault(key, {})
+        entry.setdefault("client_key", client_key)
+        contact, action, remind, comment = (
+            values[name] for name in CALL_ADMIN_COLUMNS
+        )
+        if contact:
+            entry["contact_status"] = _SHEET_TO_DB_CONTACT.get(contact, contact)
+        if action:
+            entry["next_action"] = action
+        if remind:
+            entry["callback_date"] = _parse_sheet_date(remind) or remind
+        if comment:
+            entry["comment"] = comment
+        for field, name in _ROW_FIELDS:
+            if name in index and not entry.get(field):
+                entry[field] = cells[index[name]].strip()
+    return marks
+
+
+def read_call_sheet_marks(
+    client: Any,
+    *,
+    sheet_calls: str = CALL_SHEET,
+    company_id: str = "",
+    work_date: date | None = None,
+    contact_store: Any | None = None,
+    contact_log_path: Path | str | None = None,
+    log: Callable[[str], None] | None = None,
+) -> SheetMarksSync:
+    """Шаги 1–2 суточного цикла: отметки листа → SQLite.
+
+    Лист только читается и при любом исходе остаётся прежним: очистка вынесена
+    в отдельный шаг (`rewrite_call_sheet`). Возвращаются числа прочитанных и
+    записанных отметок; если они разошлись — `DailyReportSheetsError`.
+    """
+    sheet = str(sheet_calls or "").strip() or CALL_SHEET
+    headers = list(call_sheet_header())
+    run_company = str(company_id or "").strip()
+
+    def emit(text: str) -> None:
+        if log is not None:
+            log(f"[{run_company or 'филиал'}] Google Таблицы: {text}")
+
+    rows = _read_sheet(client, sheet)
+    marks = _marks_by_key(rows, headers)
+    if not run_company:
+        run_company = next(
+            (
+                str(entry.get("company_id") or "").strip()
+                for entry in marks.values()
+                if str(entry.get("company_id") or "").strip()
+            ),
+            "",
+        )
+    store = contact_store or ContactLogStore(contact_log_path)
+    stored = _store_sheet_marks(
+        marks,
+        store,
+        company_id=run_company,
+        work_date=work_date or date.today(),
+        emit=emit,
+    )
+    if stored != len(marks):
+        raise DailyReportSheetsError(
+            f"отметки не сохранены в SQLite: прочитано {len(marks)}, "
+            f"записано {stored}. Лист не изменён."
+        )
+    emit(
+        f"лист «{sheet}»: прочитано {len(marks)} отметок, "
+        f"записано в SQLite {stored}; строк листа — {len(rows)}."
+    )
+    return SheetMarksSync(
+        company_id=run_company,
+        sheet=sheet,
+        rows_read=len(rows),
+        marks_read=len(marks),
+        marks_stored=stored,
+    )
+
+
+def _has_values(row: Sequence[Any]) -> bool:
+    return any(str(value or "").strip() for value in row)
+
+
+@dataclass(frozen=True)
+class SheetSummaryPlan:
+    """Итог записи листа «Сводка»: оперативный снимок на момент запуска."""
+
+    company_id: str
+    sheet: str
+    clear_range: str | None
+    write_range: str
+    rows_to_clear: int
+    rows_to_write: int
+    columns: int
+    dry_run: bool
+
+
+def rewrite_summary_sheet(
+    report: DailyReport,
+    *,
+    client: Any,
+    sheet_summary: str = SUMMARY_SHEET,
+    dry_run: bool = False,
+    log: Callable[[str], None] | None = None,
+) -> SheetSummaryPlan:
+    """Полностью перезаписать лист «Сводка» оперативным снимком.
+
+    Содержимое берётся из той же сборки, что и в `write_daily_report_sheets`
+    (`_summary_block`: тот же порядок и значения). Лист очищается целиком и
+    пишется с A1, поэтому повторный запуск не добавляет блоки. Отметок и
+    данных клиентов на листе нет. Оформление (ширины, перенос, диаграммы) не
+    создаётся и не сбрасывается: меняются только значения.
+    """
+    sheet = str(sheet_summary or "").strip() or SUMMARY_SHEET
+    grid = [list(row) for row in _summary_block(report)]
+    width = max([1] + [len(row) for row in grid])
+    padded = [row + [""] * (width - len(row)) for row in grid]
+
+    def emit(text: str) -> None:
+        if log is not None:
+            log(f"[{report.header.company_id}] Google Таблицы: {text}")
+
+    rows = _read_sheet(client, sheet)
+    used_rows = len(rows)
+    used_width = max([width] + [len(row) for row in rows])
+    clear_range = (
+        f"A1:{column_letter(used_width)}{max(used_rows, len(padded))}"
+        if used_rows >= 1
+        else None
+    )
+    detail = (
+        f"лист «{sheet}»: очищен целиком ({clear_range or 'нечего'}), "
+        f"записано {len(padded)} строк × {width} столбцов с A1"
+    )
+    if dry_run:
+        emit(f"пробный запуск, лист не изменён: {detail}")
+    else:
+        if clear_range is not None:
+            answer = client.clear_values(sheet, clear_range)
+            emit(f"clear {clear_range} -> {_api_answer(answer)}")
+        if padded:
+            answer = client.write_values(sheet, "A1", padded)
+            emit(f"update A1 ({len(padded)} строк) -> {_api_answer(answer)}")
+        emit(detail)
+    return SheetSummaryPlan(
+        company_id=report.header.company_id,
+        sheet=sheet,
+        clear_range=clear_range,
+        write_range=f"A1:{column_letter(width)}{max(len(padded), 1)}",
+        rows_to_clear=used_rows,
+        rows_to_write=len(padded),
+        columns=width,
+        dry_run=dry_run,
+    )
+
+
+def rewrite_call_sheet(
+    report: DailyReport,
+    *,
+    client: Any,
+    sheet_calls: str = CALL_SHEET,
+    contact_store: Any | None = None,
+    contact_log_path: Path | str | None = None,
+    synced: SheetMarksSync | None = None,
+    dry_run: bool = False,
+    reset_sheet: bool = False,
+    log: Callable[[str], None] | None = None,
+) -> SheetRewritePlan:
+    """Шаг 5 суточного цикла: очистить лист с A2 и записать новые строки.
+
+    Строка 1 — шапка столбцов: она не очищается и не перезаписывается, новые
+    строки пишутся в A2. Перед очисткой сверяются числа прочитанных из листа и
+    записанных в SQLite отметок; при расхождении лист не меняется. При
+    `dry_run` лист только читается.
+
+    `reset_sheet` — одноразовый перевод листа из блочного формата: весь лист
+    (включая строку 1) очищается, шапка `call_sheet_header()` пишется в A1,
+    строки — с A2. Без флага блочный лист не очищается.
+    """
+    sheet = str(sheet_calls or "").strip() or CALL_SHEET
+    headers = list(call_sheet_header())
+
+    def emit(text: str) -> None:
+        if log is not None:
+            log(f"[{report.header.company_id}] Google Таблицы: {text}")
+
+    rows = _read_sheet(client, sheet)
+    layout = _call_sheet_layout(rows, headers)
+    reset_layout = layout in ("blocks", "unknown")
+    if reset_layout and not reset_sheet:
+        raise DailyReportSheetsError(
+            f"лист «{sheet}»: формат не плоский ({layout}) — очистить с A2 "
+            "без потери данных нельзя. Лист не изменён. Для одноразового "
+            "перевода листа в плоский формат запустите с --reset-sheet."
+        )
+    if synced is not None:
+        if synced.company_id and synced.company_id != report.header.company_id:
+            raise DailyReportSheetsError(
+                f"отметки прочитаны для филиала {synced.company_id}, а отчёт "
+                f"филиала {report.header.company_id}. Лист не изменён."
+            )
+        # Перечитывание и повторное сохранение: правка администратора, сделанная
+        # во время загрузки истории, тоже попадёт в SQLite до очистки листа.
+        current = _marks_by_key(rows, headers)
+        store = contact_store or ContactLogStore(contact_log_path)
+        stored = _store_sheet_marks(
+            current,
+            store,
+            company_id=report.header.company_id,
+            work_date=report.header.work_date,
+            emit=emit,
+        )
+        if stored != len(current) or synced.marks_read != len(current):
+            raise DailyReportSheetsError(
+                f"отметки не сохранены в SQLite: прочитано "
+                f"{synced.marks_read}, в листе {len(current)}, записано "
+                f"{stored}. Лист не изменён."
+            )
+        synced = SheetMarksSync(
+            company_id=report.header.company_id,
+            sheet=sheet,
+            rows_read=len(rows),
+            marks_read=len(current),
+            marks_stored=stored,
+        )
+
+    if synced is not None:
+        emit(
+            f"отметок листа прочитано {synced.marks_read}, "
+            f"сохранено в SQLite {synced.marks_stored}."
+        )
+    grid = [
+        list(row) for row in _call_sheet_rows(report) if _has_values(row[1:])
+    ]
+    width = max([len(headers)] + [len(row) for row in grid] + [1])
+    used_width = max([width] + [len(row) for row in rows])
+    used_rows = len(rows)
+    padded = [row + [""] * (width - len(row)) for row in grid]
+    header_text = (
+        f"шапка {len(headers)} столбцов: «{headers[0]}» … «{headers[-1]}»"
+    )
+    if reset_layout:
+        clear_range = (
+            f"A1:{column_letter(used_width)}{max(used_rows, 1)}"
+            if used_rows >= 1
+            else None
+        )
+        rows_to_clear = used_rows
+        write_range = "A1"
+        payload = [headers, *padded]
+        detail = (
+            f"лист «{sheet}»: сброс формата — очищено {rows_to_clear} строк "
+            f"({clear_range or 'нечего'}), {header_text}, записано "
+            f"{len(padded)} строк × {width} столбцов с A2"
+        )
+    elif layout == "empty":
+        clear_range = None
+        rows_to_clear = 0
+        write_range = "A1"
+        payload = [headers, *padded]
+        detail = (
+            f"лист «{sheet}»: пуст — {header_text}, записано "
+            f"{len(padded)} строк × {width} столбцов с A2"
+        )
+    else:
+        clear_range = (
+            f"A2:{column_letter(used_width)}{used_rows}"
+            if used_rows >= 1
+            else None
+        )
+        rows_to_clear = max(used_rows - 1, 0)
+        write_range = "A2"
+        payload = padded
+        detail = (
+            f"лист «{sheet}»: очищено {rows_to_clear} строк "
+            f"({clear_range or 'нечего'}), записано {len(padded)} строк "
+            f"× {width} столбцов с A2"
+        )
+    if dry_run:
+        emit(f"пробный запуск, лист не изменён: {detail}")
+    else:
+        if clear_range is not None:
+            answer = client.clear_values(sheet, clear_range)
+            emit(f"clear {clear_range} -> {_api_answer(answer)}")
+        if payload:
+            answer = client.write_values(sheet, write_range, payload)
+            emit(
+                f"update {write_range} ({len(payload)} строк) -> "
+                f"{_api_answer(answer)}"
+            )
+        emit(detail)
+    start_row = 1 if (reset_layout or layout == "empty") else 2
+    return SheetRewritePlan(
+        company_id=report.header.company_id,
+        sheet=sheet,
+        clear_range=clear_range,
+        write_range=(
+            f"A{start_row}:{column_letter(width)}"
+            f"{max(len(padded) + start_row - 1, start_row)}"
+        ),
+        rows_to_clear=rows_to_clear,
+        rows_to_write=len(padded),
+        marks_read=synced.marks_read if synced is not None else 0,
+        marks_stored=synced.marks_stored if synced is not None else 0,
+        dry_run=dry_run,
+        reset_sheet=reset_layout,
+    )
+
+
+def _mark_work_date(entry: Mapping[str, str], company_id: str, fallback: date) -> date:
+    """Дата работы отметки: из `release_id` филиала, иначе — дата запуска."""
+    match = _RELEASE_DATE_RE.match(str(entry.get("release_id") or "").strip())
+    if match is None or match.group(1) != str(company_id):
+        return fallback
+    try:
+        found = datetime.strptime(match.group(2), "%Y%m%d").date()
+    except ValueError:
+        return fallback
+    return found if found <= fallback else fallback
+
+
+def _store_sheet_marks(
+    marks: Mapping[str, Mapping[str, str]],
+    store: Any,
+    *,
+    company_id: str,
+    work_date: date,
+    emit: Callable[[str], None] | None = None,
+) -> int:
+    """Сохранить отметки листа в `contact_marks`; вернуть число записанных.
+
+    Пустые поля не затирают сохранённые: пустой статус не передаётся, а
+    остальные поля защищает `upsert_marks`. Неизвестный статус не угадывается:
+    такая отметка остаётся в листе, а запуск останавливается до очистки.
+    """
+    if not marks:
+        return 0
+    expected = str(company_id or "").strip()
+    if not expected:
+        expected = next(
+            (
+                str(entry.get("company_id") or "").strip()
+                for entry in marks.values()
+                if str(entry.get("company_id") or "").strip()
+            ),
+            "",
+        )
+    if not expected:
+        raise DailyReportSheetsError(
+            "не удалось определить филиал отметки: нет company_id ни в строке "
+            "листа, ни в запуске. Лист не изменён."
+        )
+    now_text = datetime.now(timezone.utc).astimezone().isoformat(
+        timespec="seconds"
+    )
+    records: list[dict[str, Any]] = []
+    for mark_key, entry in marks.items():
+        contact = str(entry.get("contact_status") or "").strip()
+        status = ""
+        if contact:
+            status = _SHEET_TO_DB_CONTACT.get(contact) or contact
+            if status not in CONTACT_STATUSES:
+                raise DailyReportSheetsError(
+                    f"неизвестная отметка «{contact}» (mark_key {mark_key}); "
+                    "допустимы: "
+                    + ", ".join(sorted(_SHEET_TO_DB_CONTACT))
+                    + ". Лист не изменён."
+                )
+        row_company = str(entry.get("company_id") or "").strip()
+        if row_company and row_company != expected:
+            raise DailyReportSheetsError(
+                f"отметка mark_key {mark_key} относится к филиалу "
+                f"{row_company}, а запуск — {expected}. Лист не изменён."
+            )
+        records.append(
+            {
+                "mark_key": mark_key,
+                "company_id": expected,
+                "work_date": _mark_work_date(
+                    entry, expected, work_date
+                ).isoformat(),
+                "release_id": str(entry.get("release_id") or "").strip(),
+                "task_id": str(entry.get("task_id") or "").strip(),
+                "imported_at": now_text,
+                "client_key": str(entry.get("client_key") or "").strip(),
+                "client_name": str(entry.get("client_name") or "").strip(),
+                "phone": str(entry.get("phone") or "").strip(),
+                "staff_id": str(entry.get("staff_id") or "").strip(),
+                "staff_name": str(entry.get("staff_name") or "").strip(),
+                "category": str(
+                    entry.get("category_code") or entry.get("category") or ""
+                ).strip(),
+                "window_start": str(entry.get("window_start") or "").strip(),
+                "window_text": str(entry.get("window_text") or "").strip(),
+                "contact_status": status,
+                "comment": str(entry.get("comment") or "").strip(),
+                "next_action": str(entry.get("next_action") or "").strip(),
+                "callback_date": _parse_sheet_date(
+                    str(entry.get("callback_date") or "")
+                ),
+                "marked_at": now_text,
+                "updated_at": now_text,
+            }
+        )
+    try:
+        stored = int(store.upsert_marks(records) or 0)
+    except ContactLogError as exc:
+        raise DailyReportSheetsError(
+            f"отметки листа не сохранены в SQLite: {exc}"
+        ) from exc
+    if stored != len(marks):
+        return stored
+    if emit is not None:
+        emit(f"отметок листа сохранено в SQLite: {stored}")
+    return stored
+
 
 

@@ -7,6 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -15,15 +16,22 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import build_daily_report as cli  # noqa: E402
-from dashboard.admin_registry import Administrator  # noqa: E402
+from dashboard.admin_registry import AdminRegistry, Administrator  # noqa: E402
+from dashboard.contact_log import ContactLogStore  # noqa: E402
 from dashboard.daily_report import (  # noqa: E402
     DailyReport,
     ReportHeader,
     RevenueBlock,
     RevenueDay,
+    call_sheet_header,
 )
-from dashboard.daily_report_sheets import write_report_to_sheets  # noqa: E402
+from dashboard.daily_report_sheets import (  # noqa: E402
+    SUMMARY_TITLE,
+    write_report_to_sheets,
+)
+from dashboard.daily_report_xlsx import CALL_SHEET, SUMMARY_SHEET  # noqa: E402
 from dashboard.sheets.client import GoogleSheetsClient  # noqa: E402
+from dashboard.who_to_invite import WhoToInvite  # noqa: E402
 
 COMPANIES = "78021,99817,183947,578943"
 
@@ -592,6 +600,61 @@ class WriteOutputsTests(unittest.TestCase):
             self.assertFalse(outputs.sheets_written)
             self.assertIn("Google недоступен", outputs.sheets_error or "")
 
+    def test_dry_run_writes_no_file_and_no_sheets(self) -> None:
+        seen: list[DailyReport] = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            outputs = cli.write_report_outputs(
+                _minimal_report(),
+                output,
+                report_format="both",
+                administrators=(),
+                sheets_writer=seen.append,
+                dry_run=True,
+            )
+
+            self.assertFalse(output.exists())
+            self.assertIsNone(outputs.xlsx_path)
+            self.assertFalse(outputs.sheets_written)
+            self.assertIsNone(outputs.sheets_error)
+        self.assertEqual(len(seen), 1)
+
+    def test_dry_run_without_writer_skips_old_sheets_export(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            with mock.patch.object(cli, "write_report_to_sheets") as old:
+                outputs = cli.write_report_outputs(
+                    _minimal_report(),
+                    output,
+                    report_format="sheets",
+                    sheets_settings={"sheet_calls": "Кого позвать"},
+                    dry_run=True,
+                )
+
+            old.assert_not_called()
+        self.assertFalse(outputs.sheets_written)
+        self.assertFalse(output.exists())
+
+    def test_custom_writer_replaces_old_sheets_export(self) -> None:
+        seen: list[DailyReport] = []
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.xlsx"
+
+            with mock.patch.object(cli, "write_report_to_sheets") as old:
+                outputs = cli.write_report_outputs(
+                    _minimal_report(),
+                    output,
+                    report_format="sheets",
+                    sheets_writer=seen.append,
+                )
+
+            old.assert_not_called()
+        self.assertTrue(outputs.sheets_written)
+        self.assertEqual(len(seen), 1)
+        self.assertFalse(output.exists())
+
 
 class MainFormatTests(unittest.TestCase):
     def test_sheets_only_success_returns_0(self) -> None:
@@ -664,6 +727,468 @@ class MainFormatTests(unittest.TestCase):
         self.assertIn("создано 0 из 2", stdout)
         self.assertIn("Ошибки Google Таблиц", stdout)
         self.assertIn("данных нет", stdout)
+
+
+class _CycleSheetsClient:
+    """Минимальный поддельный клиент Google Sheets для суточного цикла."""
+
+    def __init__(
+        self,
+        sheets: dict[str, list[list[str]]],
+        *,
+        fail_on: str | None = None,
+    ) -> None:
+        self.sheets = {
+            name: [list(row) for row in rows]
+            for name, rows in sheets.items()
+        }
+        self.cleared: list[tuple[str, str]] = []
+        self.writes: list[tuple[str, str]] = []
+        self.fail_on = fail_on
+
+    def read_values(self, sheet: str, range_a1: str) -> list[list[str]]:
+        del range_a1
+        return [list(row) for row in self.sheets.get(sheet, [])]
+
+    def clear_values(self, sheet: str, range_a1: str) -> dict[str, str]:
+        if self.fail_on == sheet:
+            raise RuntimeError(f"Google недоступен: {sheet}")
+        self.cleared.append((sheet, range_a1))
+        target = str(range_a1 or "").strip().upper()
+        if target.startswith("A2"):
+            # Как в Google Таблицах: очистка с A2 не трогает строку 1.
+            existing = [list(row) for row in self.sheets.get(sheet, [])]
+            self.sheets[sheet] = existing[:1]
+        else:
+            self.sheets[sheet] = []
+        return {"clearedRange": range_a1}
+
+    def write_values(
+        self,
+        sheet: str,
+        range_a1: str,
+        values: list[list[str]],
+        *,
+        value_input_option: str = "USER_ENTERED",
+    ) -> dict[str, str]:
+        del value_input_option
+        if self.fail_on == sheet:
+            raise RuntimeError(f"Google недоступен: {sheet}")
+        self.writes.append((sheet, range_a1))
+        grid = [list(row) for row in values]
+        target = str(range_a1 or "").strip().upper()
+        if target.startswith("A2"):
+            existing = [list(row) for row in self.sheets.get(sheet, [])]
+            self.sheets[sheet] = existing[:1] + grid
+        else:
+            self.sheets[sheet] = grid
+        return {"updatedRange": range_a1}
+
+
+def _cycle_sheet() -> dict[str, list[list[str]]]:
+    headers = list(call_sheet_header())
+    row = [""] * len(headers)
+    for name, value in {
+        "mark_key": "mk-1",
+        "client_key": "79001112233",
+        "company_id": "78021",
+        "Клиент": "Анна",
+        "Как связались": "WhatsApp",
+        "Комментарий": "перезвонить утром",
+    }.items():
+        row[headers.index(name)] = value
+    return {CALL_SHEET: [headers, row]}
+
+
+def _echo_builder(seen: list[dict]):
+    def builder(company_id, work_date, **kwargs):
+        seen.append(kwargs)
+        return cli.BranchResult(
+            company_id=company_id,
+            output=None,
+            daily=None,
+            sheets_written=True,
+        )
+
+    return builder
+
+
+class DailyCycleArgumentTests(unittest.TestCase):
+    def test_flags_default_off(self) -> None:
+        args = cli.parse_args([])
+
+        self.assertFalse(args.daily_cycle)
+        self.assertFalse(args.dry_run)
+
+    def test_dry_run_without_cycle_is_usage_error(self) -> None:
+        code, _stdout, stderr = _run_main(
+            ["--company", "78021", "--format", "sheets", "--dry-run"],
+            _echo_builder([]),
+        )
+
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn("--daily-cycle", stderr)
+
+    def test_daily_cycle_requires_sheets_format(self) -> None:
+        code, _stdout, stderr = _run_main(
+            ["--company", "78021", "--daily-cycle"],
+            _echo_builder([]),
+        )
+
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn("--format", stderr)
+
+    def test_daily_cycle_flags_reach_branch_builder(self) -> None:
+        seen: list[dict] = []
+
+        code, _stdout, _stderr = _run_main(
+            [
+                "--company",
+                "78021",
+                "--format",
+                "sheets",
+                "--daily-cycle",
+                "--dry-run",
+            ],
+            _echo_builder(seen),
+        )
+
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0]["daily_cycle"])
+        self.assertTrue(seen[0]["dry_run"])
+        self.assertFalse(seen[0]["reset_sheet"])
+
+    def test_reset_sheet_without_cycle_is_usage_error(self) -> None:
+        code, _stdout, stderr = _run_main(
+            ["--company", "78021", "--format", "sheets", "--reset-sheet"],
+            _echo_builder([]),
+        )
+
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn("--reset-sheet", stderr)
+
+    def test_reset_sheet_requires_sheets_format(self) -> None:
+        code, _stdout, stderr = _run_main(
+            ["--company", "78021", "--daily-cycle", "--reset-sheet"],
+            _echo_builder([]),
+        )
+
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn("--format", stderr)
+
+    def test_reset_sheet_flag_reaches_branch_builder(self) -> None:
+        seen: list[dict] = []
+
+        code, _stdout, _stderr = _run_main(
+            [
+                "--company",
+                "78021",
+                "--format",
+                "both",
+                "--daily-cycle",
+                "--reset-sheet",
+                "--dry-run",
+            ],
+            _echo_builder(seen),
+        )
+
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0]["reset_sheet"])
+        self.assertTrue(seen[0]["dry_run"])
+        self.assertEqual(seen[0]["report_format"], "both")
+
+
+class DryRunPrintingTests(unittest.TestCase):
+    def _summary(self, **kwargs) -> str:
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            cli._print_summary(_minimal_report(), None, **kwargs)
+        return stdout.getvalue()
+
+    def test_dry_run_summary_says_nothing_written(self) -> None:
+        text = self._summary(dry_run=True)
+
+        self.assertIn("пробный запуск, ничего не записано", text)
+        self.assertNotIn("записаны", text)
+        self.assertNotIn("лист «Кого позвать» записан", text)
+
+    def test_plain_sheets_summary_is_unchanged(self) -> None:
+        text = self._summary(sheets_written=True)
+
+        self.assertIn("листы «Сводка» и «Кого позвать» записаны", text)
+
+    def test_final_summary_of_dry_run_says_nothing_written(self) -> None:
+        created = [
+            cli.BranchResult(
+                company_id="78021", output=None, daily=None, dry_run=True
+            )
+        ]
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            cli._print_final_summary(
+                ("78021",), created, [], dry_run=True
+            )
+        text = stdout.getvalue()
+
+        self.assertIn("ничего не записано", text)
+        self.assertIn("Собраны:", text)
+        self.assertNotIn("Google Таблицы", text)
+
+
+class DailyCycleOrderTests(unittest.TestCase):
+    def test_history_failure_keeps_sheet_and_stores_marks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = ContactLogStore(Path(directory) / "contact_log.sqlite3")
+            sheets = dict(_cycle_sheet())
+            sheets[SUMMARY_SHEET] = [["старая сводка"]]
+            client = _CycleSheetsClient(sheets)
+            registry = AdminRegistry(
+                company_id="78021",
+                administrators=(Administrator(id="adm-01", name="Иванова Мария"),),
+            )
+
+            def history(*args, **kwargs):
+                raise cli.BranchReportError(
+                    "Обновляю историю: YCLIENTS недоступен"
+                )
+
+            with (
+                mock.patch.object(
+                    cli, "load_admin_registry", return_value=registry
+                ),
+                mock.patch.object(
+                    cli, "ensure_history_loaded", side_effect=history
+                ),
+                mock.patch.object(cli, "load_three_day_report") as load_report,
+            ):
+                with self.assertRaises(cli.BranchReportError) as caught:
+                    cli.build_report_for_company(
+                        "78021",
+                        date(2026, 11, 18),
+                        now=datetime(
+                            2026, 11, 18, 9, 0, tzinfo=timezone.utc
+                        ),
+                        admin_id=None,
+                        admin_registry_path=None,
+                        output=Path(directory) / "report.xlsx",
+                        allow_no_shifts=False,
+                        store=object(),
+                        rules=None,
+                        service_rules={},
+                        report_format="sheets",
+                        sheets_settings={
+                            "sheet_calls": CALL_SHEET,
+                            "sheet_summary": SUMMARY_SHEET,
+                        },
+                        daily_cycle=True,
+                        marks_store=store,
+                        sheets_client=client,
+                    )
+
+            self.assertIn("YCLIENTS", str(caught.exception))
+            self.assertEqual(client.cleared, [])
+            self.assertEqual(client.writes, [])
+            self.assertEqual(
+                client.sheets[CALL_SHEET], _cycle_sheet()[CALL_SHEET]
+            )
+            self.assertEqual(client.sheets[SUMMARY_SHEET], [["старая сводка"]])
+            stored = store.get_mark("mk-1")
+            self.assertIsNotNone(stored)
+            self.assertEqual(stored["contact_status"], "whatsapp")
+            self.assertEqual(stored["comment"], "перезвонить утром")
+            load_report.assert_not_called()
+
+    def test_history_loader_reports_failure_as_branch_error(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = cli.VisitHistoryStore(Path(directory) / "history.sqlite3")
+
+            def failing_fetcher(company_id, start, end):
+                raise RuntimeError("YCLIENTS недоступен")
+
+            with self.assertRaises(cli.BranchReportError) as caught:
+                cli.ensure_history_loaded(
+                    store,
+                    "78021",
+                    date(2026, 11, 18),
+                    fetcher=failing_fetcher,
+                )
+
+        self.assertIn("YCLIENTS", str(caught.exception))
+
+
+class DailyCycleGoogleWriteTests(unittest.TestCase):
+    """Сколько вызовов записи в Google делает полный суточный цикл."""
+
+    def _run_cycle(
+        self,
+        directory: str,
+        *,
+        dry_run: bool,
+        client,
+        expect_error: type[BaseException] | None = None,
+    ):
+        day = date(2026, 11, 18)
+        registry = AdminRegistry(
+            company_id="78021",
+            administrators=(Administrator(id="adm-01", name="Иванова Мария"),),
+        )
+        store = ContactLogStore(Path(directory) / "contact_log.sqlite3")
+        history = cli.VisitHistoryStore(Path(directory) / "history.sqlite3")
+        paused = SimpleNamespace(
+            excluded_keys=frozenset(), callbacks_due=frozenset()
+        )
+        settings = {
+            "sheet_calls": CALL_SHEET,
+            "sheet_summary": SUMMARY_SHEET,
+        }
+        with (
+            mock.patch.object(
+                cli, "load_admin_registry", return_value=registry
+            ),
+            mock.patch.object(
+                cli, "load_sheet_settings", return_value=settings
+            ),
+            mock.patch.object(cli, "ensure_history_loaded"),
+            mock.patch.object(cli, "ensure_fresh_history"),
+            mock.patch.object(
+                cli,
+                "load_three_day_report",
+                return_value=[
+                    {"date": day, "appointments": [], "staff": []}
+                ],
+            ),
+            mock.patch.object(cli, "_load_shifts", return_value=None),
+            mock.patch.object(cli, "build_load_check"),
+            mock.patch.object(cli, "load_branch_config", return_value=None),
+            mock.patch.object(
+                cli, "_resolve_company_title", return_value="Точка красоты"
+            ),
+            mock.patch.object(
+                cli, "_paused_pairs", return_value=(paused, 21)
+            ),
+            mock.patch.object(
+                cli, "build_invite_queue", return_value=WhoToInvite(windows=())
+            ),
+            mock.patch.object(cli, "BranchSettingsStore"),
+            mock.patch.object(
+                cli.RecordExplanationStore, "load_for", return_value={}
+            ),
+            mock.patch.object(cli, "write_report_to_sheets") as old_export,
+        ):
+            arguments = dict(
+                now=datetime(2026, 11, 18, 9, 0, tzinfo=timezone.utc),
+                admin_id=None,
+                admin_registry_path=None,
+                output=Path(directory) / "report.xlsx",
+                allow_no_shifts=True,
+                store=history,
+                rules=None,
+                service_rules={},
+                report_format="sheets",
+                sheets_settings=settings,
+                daily_cycle=True,
+                dry_run=dry_run,
+                marks_store=store,
+                sheets_client=client,
+            )
+            if expect_error is not None:
+                with self.assertRaises(expect_error) as caught:
+                    cli.build_report_for_company("78021", day, **arguments)
+                old_export.assert_not_called()
+                return caught.exception
+            result = cli.build_report_for_company("78021", day, **arguments)
+        old_export.assert_not_called()
+        return result
+
+    def test_daily_cycle_dry_run_makes_no_write_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = _CycleSheetsClient({CALL_SHEET: [], SUMMARY_SHEET: []})
+
+            result = self._run_cycle(directory, dry_run=True, client=client)
+
+            self.assertEqual(client.writes, [])
+            self.assertEqual(client.cleared, [])
+            self.assertEqual(client.sheets[CALL_SHEET], [])
+            self.assertEqual(client.sheets[SUMMARY_SHEET], [])
+            self.assertFalse(result.sheets_written)
+            self.assertTrue(result.dry_run)
+            self.assertTrue(result.daily_cycle)
+            self.assertIsNone(result.output)
+            self.assertFalse((Path(directory) / "report.xlsx").exists())
+
+    def test_daily_cycle_writes_both_sheets_without_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = _CycleSheetsClient({CALL_SHEET: [], SUMMARY_SHEET: []})
+
+            result = self._run_cycle(directory, dry_run=False, client=client)
+
+            self.assertEqual(
+                [item[:2] for item in client.writes],
+                [(CALL_SHEET, "A1"), (SUMMARY_SHEET, "A1")],
+            )
+            self.assertEqual(client.cleared, [])
+            calls = client.sheets[CALL_SHEET]
+            self.assertEqual(calls[0], list(call_sheet_header()))
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(
+                any(row and row[0] == "Дата работы" for row in calls)
+            )
+            summary = client.sheets[SUMMARY_SHEET]
+            self.assertEqual(summary[0][0], SUMMARY_TITLE)
+            self.assertEqual(
+                sum(1 for row in summary if row and row[0] == SUMMARY_TITLE),
+                1,
+            )
+            self.assertTrue(result.sheets_written)
+            self.assertTrue(result.daily_cycle)
+            self.assertFalse(result.dry_run)
+            self.assertFalse((Path(directory) / "report.xlsx").exists())
+
+    def test_daily_cycle_twice_keeps_row_count_on_both_sheets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = _CycleSheetsClient({CALL_SHEET: [], SUMMARY_SHEET: []})
+
+            self._run_cycle(directory, dry_run=False, client=client)
+            calls_rows = len(client.sheets[CALL_SHEET])
+            summary_rows = len(client.sheets[SUMMARY_SHEET])
+            self._run_cycle(directory, dry_run=False, client=client)
+
+            self.assertEqual(len(client.sheets[CALL_SHEET]), calls_rows)
+            self.assertEqual(len(client.sheets[SUMMARY_SHEET]), summary_rows)
+            self.assertEqual(
+                sum(
+                    1
+                    for row in client.sheets[SUMMARY_SHEET]
+                    if row and row[0] == SUMMARY_TITLE
+                ),
+                1,
+            )
+
+    def test_summary_write_error_keeps_calls_sheet_written(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = _CycleSheetsClient(
+                {CALL_SHEET: [], SUMMARY_SHEET: []}, fail_on=SUMMARY_SHEET
+            )
+
+            error = self._run_cycle(
+                directory,
+                dry_run=False,
+                client=client,
+                expect_error=cli.BranchSheetsError,
+            )
+
+            self.assertIsInstance(error, cli.BranchSheetsError)
+            self.assertIn("Кого позвать", str(error))
+            self.assertIn("Сводка", str(error))
+            self.assertEqual(
+                [item[:2] for item in client.writes], [(CALL_SHEET, "A1")]
+            )
+            self.assertEqual(
+                client.sheets[CALL_SHEET][0], list(call_sheet_header())
+            )
+            self.assertEqual(client.sheets[SUMMARY_SHEET], [])
 
 
 if __name__ == "__main__":

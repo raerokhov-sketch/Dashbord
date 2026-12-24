@@ -61,12 +61,23 @@ from dashboard.branch_settings import (  # noqa: E402
     BranchSettingsStore,
 )
 from dashboard.client_history import selected_period  # noqa: E402
+from dashboard.contact_log import ContactLogStore  # noqa: E402
 from dashboard.daily_report import (  # noqa: E402
     DailyReport,
     DailyReportError,
     build_daily_report,
 )
-from dashboard.daily_report_sheets import write_report_to_sheets  # noqa: E402
+from dashboard.daily_report_sheets import (  # noqa: E402
+    CALL_SHEET,
+    SUMMARY_SHEET,
+    DailyReportSheetsError,
+    build_sheets_client,
+    load_sheet_settings,
+    read_call_sheet_marks,
+    rewrite_call_sheet,
+    rewrite_summary_sheet,
+    write_report_to_sheets,
+)
 from dashboard.daily_report_xlsx import write_daily_report_xlsx  # noqa: E402
 from dashboard.daily_invite import (  # noqa: E402
     DailyInviteConfigError,
@@ -105,6 +116,7 @@ from dashboard.shifts_check import (  # noqa: E402
 from dashboard.visit_history import (  # noqa: E402
     STATUS_COMPLETE,
     VisitHistoryStore,
+    sync_all_visit_history,
 )
 from dashboard.who_to_invite_ui import (  # noqa: E402
     HISTORY_DAYS,
@@ -112,6 +124,7 @@ from dashboard.who_to_invite_ui import (  # noqa: E402
 )
 from dashboard.yclients_data import (  # noqa: E402
     configured_company_ids,
+    create_history_records_fetcher,
     load_three_day_report,
 )
 
@@ -141,8 +154,11 @@ def _print_summary(
     *,
     sheets_written: bool = False,
     sheets_error: str | None = None,
+    dry_run: bool = False,
 ) -> None:
-    if output is None:
+    if dry_run:
+        print("Файл отчёта: пробный запуск, файл не создан.")
+    elif output is None:
         print("Файл отчёта: не создавался (формат sheets).")
     else:
         print(f"Файл отчёта: {output}")
@@ -160,7 +176,9 @@ def _print_summary(
     print(f"Проблемных записей: {len(daily.problems)}")
     print(f"Окон и сценариев: {len(daily.windows)}")
     print(f"Строк «кого позвать»: {len(daily.calls)}")
-    if sheets_written:
+    if dry_run:
+        print("Google Таблицы: пробный запуск, ничего не записано.")
+    elif sheets_written:
         print("Google Таблицы: листы «Сводка» и «Кого позвать» записаны.")
     if sheets_error:
         print(f"Google Таблицы: ошибка — {sheets_error}")
@@ -192,6 +210,8 @@ class BranchResult:
     daily: DailyReport | None
     sheets_written: bool = False
     sheets_error: str | None = None
+    dry_run: bool = False
+    daily_cycle: bool = False
 
 
 EXAMPLES = """примеры:
@@ -200,11 +220,32 @@ EXAMPLES = """примеры:
   build_daily_report.py --company 78021,99817 --date 2026-11-30 --output-dir reports
   build_daily_report.py --company 78021 --admin adm-01 --output report.xlsx
   build_daily_report.py --company 578943 --format both
+  build_daily_report.py --company 78021 --daily-cycle --format sheets
+  build_daily_report.py --company 78021 --daily-cycle --format sheets --dry-run
 
 форматы (--format):
   xlsx   — только файл XLSX (по умолчанию);
   sheets — только Google Таблицы (листы «Сводка» и «Кого позвать»);
   both   — сначала XLSX, затем Google Таблицы; ошибка Google не отменяет файл.
+
+суточный цикл (--daily-cycle, --format sheets или both):
+  1. отметки листа «Кого позвать» читаются и пишутся в SQLite;
+  2. история клиентов загружается существующим sync_all_visit_history;
+  3. текущий подбор и отчёт собираются существующей моделью DailyReport;
+  4. только после успеха 1–3 лист «Кого позвать» очищается с A2 (шапка
+     в строке 1 цела) и заполняется новыми строками, затем лист «Сводка»
+     перезаписывается целиком с A1 оперативным снимком.
+  Ошибка шагов 1–3 оставляет оба листа без изменений. Ошибка записи
+  «Сводки» не откатывает «Кого позвать» (код 4 и сообщение, что записано).
+  --dry-run выполняет шаги 1–3 и печатает планы обоих листов, ничего не
+  записывая.
+
+перевод листа в плоский формат (--reset-sheet, только с --daily-cycle):
+  build_daily_report.py --company 78021 --daily-cycle --format sheets --reset-sheet
+  Лист «Кого позвать» очищается целиком (включая строку 1), шапка столбцов
+  пишется в строку 1, строки — с A2. Выполняется только после сохранения
+  отметок в SQLite и успешной сборки отчёта; с --dry-run лист не меняется.
+  Без флага блочный лист не очищается и запуск останавливается с причиной.
 
 коды возврата:
   0 — отчёты созданы по всем филиалам;
@@ -318,6 +359,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Собрать файл, даже если график смен недоступен. Загрузка тогда "
             "состоит из «нет данных», а не из «свободно»."
+        ),
+    )
+    parser.add_argument(
+        "--daily-cycle",
+        action="store_true",
+        help=(
+            "суточный цикл Google Таблицы: отметки листа «Кого позвать» → "
+            "SQLite → история клиентов → отчёт → очистка листа с A2 и запись "
+            "новых строк. Ошибка до записи листа оставляет его без изменений. "
+            "Требует --format sheets или both."
+        ),
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "с --daily-cycle: выполнить шаги 1–4 и показать, сколько строк "
+            "будет очищено и записано; в лист ничего не пишется."
+        ),
+    )
+    parser.add_argument(
+        "--reset-sheet",
+        action="store_true",
+        help=(
+            "с --daily-cycle и --format sheets/both: одноразовый перевод листа "
+            "«Кого позвать» из блочного формата в плоский — очистить весь лист, "
+            "записать шапку столбцов в строку 1 и строки с A2. Только после "
+            "успешного сохранения отметок в SQLite; с --dry-run лист не меняется."
         ),
     )
     return parser.parse_args(argv)
@@ -503,6 +572,60 @@ def _report_directories(output: Path) -> tuple[Path, ...]:
     return tuple(unique)
 
 
+def ensure_history_loaded(
+    store: VisitHistoryStore,
+    company_id: str,
+    work_date: date,
+    *,
+    fetcher: Callable[[str, date, date], list[dict[str, Any]]] | None = None,
+) -> Any:
+    """Шаг 3 суточного цикла: загрузить историю визитов филиала из YCLIENTS.
+
+    Используется существующий `sync_all_visit_history` (YCLIENTS только
+    читается). Период — те же 540 дней до даты работы, которые проверяет
+    `ensure_fresh_history`. Ошибка филиала возвращается как `BranchReportError`
+    с причиной: после него лист не очищается.
+    """
+    if fetcher is None:
+        try:
+            fetcher = create_history_records_fetcher()
+        except Exception as exc:  # noqa: BLE001 - токены и настройки YCLIENTS
+            raise BranchReportError(
+                f"{STAGE_HISTORY}: YCLIENTS недоступен: {exc}"
+            ) from exc
+    try:
+        outcome = sync_all_visit_history(
+            store.path,
+            [{"company_id": company_id}],
+            work_date - timedelta(days=HISTORY_DAYS),
+            work_date,
+            fetcher,
+        )
+    except Exception as exc:  # noqa: BLE001 - сеть и локальная база
+        raise BranchReportError(
+            f"{STAGE_HISTORY}: не удалось загрузить историю: {exc}"
+        ) from exc
+    branch = next(
+        (item for item in outcome.branches if item.company_id == company_id),
+        None,
+    )
+    if branch is None:
+        raise BranchReportError(
+            f"{STAGE_HISTORY}: филиал {company_id} не обработан загрузкой."
+        )
+    if not branch.complete:
+        reason = branch.error or f"статус: {branch.status or 'нет данных'}"
+        raise BranchReportError(
+            f"{STAGE_HISTORY}: история клиентов не загружена ({reason}). "
+            "Google Таблица не изменена."
+        )
+    print(
+        f"[{company_id}] история клиентов: записей из YCLIENTS "
+        f"{branch.fetched_count}, сохранено {branch.stored_count}."
+    )
+    return branch
+
+
 def _paused_pairs(
     company_id: str,
     now: datetime,
@@ -547,6 +670,7 @@ def write_report_outputs(
     administrators: Sequence[Any] | None = None,
     sheets_settings: Mapping[str, Any] | None = None,
     sheets_writer: Callable[[DailyReport], Any] | None = None,
+    dry_run: bool = False,
 ) -> ReportOutputs:
     """Записать отчёт в выбранные форматы: xlsx, sheets или both.
 
@@ -554,11 +678,16 @@ def write_report_outputs(
     XLSX — это ошибка филиала (`BranchReportError`), как и раньше. Ошибка
     Google при both не отменяет файл и возвращается в `sheets_error`; при
     формате sheets она становится `BranchSheetsError` (код возврата 4).
+
+    `dry_run` — ничего не записывать: XLSX не создаётся, `sheets_writer`
+    вызывается только для плана (он сам обязан не писать при `dry_run`), а
+    `sheets_written` остаётся False. Без `sheets_writer` в dry-run старый
+    экспорт Google Таблиц не вызывается вовсе.
     """
     if report_format not in REPORT_FORMATS:
         raise ValueError(f"Неизвестный формат отчёта: {report_format!r}")
     xlsx_path: Path | None = None
-    if report_format in ("xlsx", "both"):
+    if report_format in ("xlsx", "both") and not dry_run:
         try:
             written = write_daily_report_xlsx(
                 daily, output, administrators=administrators
@@ -572,19 +701,28 @@ def write_report_outputs(
     sheets_written = False
     sheets_error: str | None = None
     if report_format in ("sheets", "both"):
-        try:
-            if sheets_writer is not None:
+        if sheets_writer is not None:
+            try:
                 sheets_writer(daily)
-            else:
+                sheets_written = not dry_run
+            except Exception as exc:  # noqa: BLE001 - ошибка Google не отменяет XLSX
+                sheets_error = str(exc) or type(exc).__name__
+                if report_format == "sheets":
+                    raise BranchSheetsError(
+                        f"{STAGE_FILES}: не удалось записать Google Таблицы: "
+                        f"{sheets_error}"
+                    ) from exc
+        elif not dry_run:
+            try:
                 write_report_to_sheets(daily, settings=sheets_settings)
-            sheets_written = True
-        except Exception as exc:  # noqa: BLE001 - ошибка Google не отменяет XLSX
-            sheets_error = str(exc) or type(exc).__name__
-            if report_format == "sheets":
-                raise BranchSheetsError(
-                    f"{STAGE_FILES}: не удалось записать Google Таблицы: "
-                    f"{sheets_error}"
-                ) from exc
+                sheets_written = True
+            except Exception as exc:  # noqa: BLE001 - ошибка Google не отменяет XLSX
+                sheets_error = str(exc) or type(exc).__name__
+                if report_format == "sheets":
+                    raise BranchSheetsError(
+                        f"{STAGE_FILES}: не удалось записать Google Таблицы: "
+                        f"{sheets_error}"
+                    ) from exc
     return ReportOutputs(
         xlsx_path=xlsx_path,
         sheets_written=sheets_written,
@@ -621,6 +759,12 @@ def build_report_for_company(
     report_format: str = "xlsx",
     sheets_settings: Mapping[str, Any] | None = None,
     sheets_writer: Callable[[DailyReport], Any] | None = None,
+    daily_cycle: bool = False,
+    dry_run: bool = False,
+    reset_sheet: bool = False,
+    marks_store: Any | None = None,
+    sheets_client: Any | None = None,
+    history_fetcher: Callable[[str, date, date], list[dict[str, Any]]] | None = None,
 ) -> BranchResult:
     """Собрать отчёт по одному филиалу и записать в выбранные форматы.
 
@@ -631,6 +775,15 @@ def build_report_for_company(
     «Формирую файлы» → «Готово»; при ошибке следующий этап не запускается.
     `report_format` — xlsx (по умолчанию), sheets или both. YCLIENTS только
     читается: записи не меняются, сообщения не отправляются.
+
+    `daily_cycle` — суточный цикл: отметки листа «Кого позвать» пишутся в
+    SQLite до обращения к YCLIENTS, история загружается, отчёт собирается, и
+    только после этого лист «Кого позвать» очищается с A2 и заполняется
+    заново, а лист «Сводка» перезаписывается целиком с A1 (снимок запуска).
+    Любая ошибка до записи оставляет оба листа без изменений. `dry_run`
+    выполняет те же шаги, но листы не меняет. `reset_sheet` дополнительно
+    переводит блочный лист «Кого позвать» в плоский формат: весь лист
+    очищается, шапка пишется в строку 1.
     """
     try:
         registry = load_admin_registry(
@@ -648,7 +801,68 @@ def build_report_for_company(
             f"администратор не выбран: {exc} (реестр: {source})"
         ) from exc
 
+    cycle_client: Any | None = None
+    cycle_marks_store: Any | None = None
+    cycle_sheet_calls = CALL_SHEET
+    cycle_sheet_summary = SUMMARY_SHEET
+    synced = None
+    if daily_cycle:
+        try:
+            cycle_settings = (
+                dict(sheets_settings)
+                if sheets_settings is not None
+                else load_sheet_settings()
+            )
+        except Exception as exc:  # noqa: BLE001 - настройки Google
+            raise BranchReportError(
+                f"{STAGE_FILES}: настройки Google Таблиц недоступны: {exc}"
+            ) from exc
+        cycle_sheet_calls = str(cycle_settings.get("sheet_calls") or CALL_SHEET)
+        cycle_sheet_summary = str(
+            cycle_settings.get("sheet_summary") or SUMMARY_SHEET
+        )
+        if cycle_sheet_calls == cycle_sheet_summary:
+            raise BranchReportError(
+                f"{STAGE_FILES}: листы «Сводка» и «Кого позвать» должны иметь "
+                "разные названия."
+            )
+        try:
+            cycle_client = (
+                sheets_client
+                if sheets_client is not None
+                else build_sheets_client(cycle_settings)
+            )
+        except Exception as exc:  # noqa: BLE001 - конфигурация клиента
+            raise BranchReportError(
+                f"{STAGE_FILES}: клиент Google Таблиц не создан: {exc}"
+            ) from exc
+        cycle_marks_store = (
+            marks_store if marks_store is not None else ContactLogStore()
+        )
+        try:
+            synced = read_call_sheet_marks(
+                cycle_client,
+                sheet_calls=cycle_sheet_calls,
+                company_id=company_id,
+                work_date=work_date,
+                contact_store=cycle_marks_store,
+                log=lambda text: print(text),
+            )
+        except DailyReportSheetsError as exc:
+            raise BranchReportError(
+                f"отметки листа не сохранены: {exc}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - Google API
+            raise BranchReportError(
+                f"{STAGE_FILES}: лист «Кого позвать» не прочитан: {exc}. "
+                "Google Таблица не изменена."
+            ) from exc
+
     _stage(company_id, STAGE_HISTORY)
+    if daily_cycle:
+        ensure_history_loaded(
+            store, company_id, work_date, fetcher=history_fetcher
+        )
     ensure_fresh_history(store, company_id, work_date)
 
     _stage(company_id, STAGE_SCHEDULE)
@@ -788,16 +1002,62 @@ def build_report_for_company(
         raise BranchReportError(f"отчёт не собран: {exc}") from exc
 
     _stage(company_id, STAGE_FILES)
+    # При суточном цикле старый write_daily_report_sheets (блоки выпуска) не
+    # вызывается: «Кого позвать» пишет rewrite_call_sheet с A2, «Сводка» —
+    # rewrite_summary_sheet с A1 (снимок на момент запуска).
+    writer = sheets_writer
+    if daily_cycle:
+        def writer(daily_report: DailyReport) -> Any:
+            plan_call = rewrite_call_sheet(
+                daily_report,
+                client=cycle_client,
+                sheet_calls=cycle_sheet_calls,
+                contact_store=cycle_marks_store,
+                synced=synced,
+                dry_run=dry_run,
+                reset_sheet=reset_sheet,
+                log=lambda text: print(text),
+            )
+            try:
+                plan_summary = rewrite_summary_sheet(
+                    daily_report,
+                    client=cycle_client,
+                    sheet_summary=cycle_sheet_summary,
+                    dry_run=dry_run,
+                    log=lambda text: print(text),
+                )
+            except Exception as exc:  # noqa: BLE001 - второй лист не откатывает первый
+                raise DailyReportSheetsError(
+                    f"лист «{cycle_sheet_calls}» записан, лист "
+                    f"«{cycle_sheet_summary}» не записан: {exc}"
+                ) from exc
+            return plan_call, plan_summary
     outputs = write_report_outputs(
         daily,
         output,
         report_format=report_format,
         administrators=registry.active,
         sheets_settings=sheets_settings,
-        sheets_writer=sheets_writer,
+        sheets_writer=writer,
+        dry_run=dry_run,
     )
-    if outputs.sheets_written:
-        print(f"[{company_id}] Google Таблицы: листы записаны.")
+    if daily_cycle and outputs.sheets_error:
+        # В цикле ошибка Google — это отдельный код 4, даже при --format both:
+        # XLSX (если он был) остаётся, а сообщение говорит, что записано.
+        raise BranchSheetsError(
+            f"{STAGE_FILES}: Google Таблицы записаны не полностью: "
+            f"{outputs.sheets_error}"
+        )
+    if dry_run:
+        print(
+            f"[{company_id}] Google Таблицы: пробный запуск, ничего не "
+            "записано."
+        )
+    elif outputs.sheets_written:
+        print(
+            f"[{company_id}] Google Таблицы: листы «Сводка» и «Кого позвать» "
+            "записаны."
+        )
     if outputs.sheets_error:
         _warn(company_id, f"Google Таблицы: {outputs.sheets_error}")
     _stage(company_id, STAGE_DONE)
@@ -807,6 +1067,8 @@ def build_report_for_company(
         daily=daily,
         sheets_written=outputs.sheets_written,
         sheets_error=outputs.sheets_error,
+        dry_run=dry_run,
+        daily_cycle=daily_cycle,
     )
 
 
@@ -815,20 +1077,33 @@ def _print_final_summary(
     created: list[BranchResult],
     errors: list[tuple[str, str]],
     sheets_errors: Sequence[tuple[str, str]] = (),
+    dry_run: bool = False,
 ) -> None:
     """Итоговая сводка: что создано и где ошибка.
 
     Ошибки уже напечатаны в stderr по ходу; здесь они повторяются кратко,
-    чтобы конец вывода был понятным даже при четырёх филиалах.
+    чтобы конец вывода был понятным даже при четырёх филиалах. В пробном
+    запуске подчёркивается, что ничего не записано.
     """
     print()
-    print(
-        f"=== Итог: создано {len(created)} из {len(company_ids)} отчётов ==="
-    )
+    if dry_run:
+        print(
+            f"=== Итог: пробный запуск — отчётов собрано {len(created)} "
+            f"из {len(company_ids)}, ничего не записано ==="
+        )
+    else:
+        print(
+            f"=== Итог: создано {len(created)} из {len(company_ids)} отчётов ==="
+        )
     if created:
-        print("Созданы:")
+        print("Собраны:" if dry_run else "Созданы:")
         for result in created:
-            target = result.output if result.output is not None else "Google Таблицы"
+            if dry_run:
+                target = "пробный запуск, ничего не записано"
+            elif result.output is not None:
+                target = str(result.output)
+            else:
+                target = "Google Таблицы"
             print(f"  {result.company_id} — {target}")
     if errors:
         print("Ошибки:")
@@ -870,12 +1145,38 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
+    if args.dry_run and not args.daily_cycle:
+        print(
+            "--dry-run используется только вместе с --daily-cycle.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    if args.reset_sheet and not args.daily_cycle:
+        print(
+            "--reset-sheet используется только вместе с --daily-cycle.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     try:
         requested_date: date | None = (
             resolve_work_date(args.date) if args.date else None
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    if args.daily_cycle and args.format == "xlsx":
+        print(
+            "--daily-cycle пишет в Google Таблицы: укажите --format sheets "
+            "или both.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    if args.reset_sheet and args.format == "xlsx":
+        print(
+            "--reset-sheet требует записи в Google Таблицы: укажите "
+            "--format sheets или both.",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
     output_dir = (
         Path(args.output_dir).expanduser() if args.output_dir else ROOT
@@ -944,6 +1245,9 @@ def main(argv: list[str] | None = None) -> int:
                 rules=rules,
                 service_rules=service_rules,
                 report_format=args.format,
+                daily_cycle=args.daily_cycle,
+                dry_run=args.dry_run,
+                reset_sheet=args.reset_sheet,
             )
         except BranchSheetsError as exc:
             sheets_errors.append((company_id, str(exc)))
@@ -972,9 +1276,12 @@ def main(argv: list[str] | None = None) -> int:
             result.output,
             sheets_written=result.sheets_written,
             sheets_error=result.sheets_error,
+            dry_run=result.dry_run,
         )
 
-    _print_final_summary(company_ids, created, errors, sheets_errors)
+    _print_final_summary(
+        company_ids, created, errors, sheets_errors, dry_run=args.dry_run
+    )
     if not created:
         if sheets_errors and not errors:
             return EXIT_SHEETS

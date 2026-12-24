@@ -25,10 +25,16 @@ from dashboard.daily_report import (
 from dashboard.daily_report_sheets import (
     CALL_TITLE,
     SUMMARY_TITLE,
+    DailyReportSheetsError,
+    SheetMarksSync,
     load_sheet_settings,
+    read_call_sheet_marks,
+    rewrite_call_sheet,
+    rewrite_summary_sheet,
     write_daily_report_sheets,
 )
 from dashboard.daily_report_xlsx import CALL_SHEET, SUMMARY_SHEET
+from dashboard.sheets.schema import column_letter
 
 COMPANY = "78021"
 DAY = date(2026, 11, 18)
@@ -62,7 +68,13 @@ class FakeSheetsClient:
     def clear_values(self, sheet: str, range_a1: str) -> dict[str, str]:
         self.cleared.append((sheet, range_a1))
         self.events.append(("clear", sheet, range_a1))
-        self.sheets[sheet] = []
+        target = str(range_a1 or "").strip().upper()
+        if target.startswith("A2"):
+            # Очистка с A2 не трогает строку 1 (шапку) — как в Google Таблицах.
+            existing = [list(row) for row in self.sheets.get(sheet, [])]
+            self.sheets[sheet] = existing[:1]
+        else:
+            self.sheets[sheet] = []
         return {
             "spreadsheetId": "fake",
             "clearedRange": f"'{sheet}'!{range_a1}",
@@ -80,7 +92,14 @@ class FakeSheetsClient:
         grid = [list(row) for row in values]
         self.writes.append((sheet, range_a1, grid))
         self.events.append(("write", sheet, range_a1))
-        self.sheets[sheet] = grid
+        target = str(range_a1 or "").strip().upper()
+        if target.startswith("A2"):
+            # Запись с A2: строка 1 (шапка) остаётся как была.
+            existing = [list(row) for row in self.sheets.get(sheet, [])]
+            head = existing[:1]
+            self.sheets[sheet] = head + grid
+        else:
+            self.sheets[sheet] = grid
         return {
             "spreadsheetId": "fake",
             "updatedRange": f"'{sheet}'!{range_a1}",
@@ -586,6 +605,116 @@ class WorkingDatabaseIsolationTests(unittest.TestCase):
         self.assertEqual(self._working_db_state(), before)
 
 
+def _flat_client(report: DailyReport) -> FakeSheetsClient:
+    """Лист «Кого позвать» в формате суточного цикла: шапка в строке 1."""
+    headers = list(call_sheet_header())
+    rows: list[list[str]] = [headers]
+    for item in report.calls:
+        values = call_row_values(report, item)
+        rows.append([str(values.get(name) or "") for name in headers])
+    return FakeSheetsClient({CALL_SHEET: rows})
+
+
+def _set_cell(
+    client: FakeSheetsClient, row_index: int, name: str, value: str
+) -> None:
+    headers = list(call_sheet_header())
+    client.sheets[CALL_SHEET][row_index][headers.index(name)] = value
+
+
+def _block_client(report: DailyReport) -> FakeSheetsClient:
+    """Лист «Кого позвать» в прежнем блочном формате с одной отметкой."""
+    headers = list(call_sheet_header())
+    marked = [""] * len(headers)
+    marked[headers.index("mark_key")] = "mk-1"
+    marked[headers.index("client_key")] = "79001112233"
+    marked[headers.index("company_id")] = COMPANY
+    marked[headers.index("Как связались")] = "звонок"
+    rows = [
+        [CALL_TITLE],
+        ["Дата работы", "18.11.2026"],
+        ["release_id", RELEASE],
+        ["Сформирован", "2026-11-18T09:00:00"],
+        headers,
+        marked,
+    ]
+    return FakeSheetsClient({CALL_SHEET: rows})
+
+
+class _DeafStore:
+    """Поддельная база, которая «теряет» отметки: записано меньше, чем прочитано."""
+
+    def upsert_marks(self, records) -> int:
+        del records
+        return 0
+
+
+class SummarySheetCycleTests(TemporaryStoreTestCase):
+    """Лист «Сводка» в цикле: снимок на момент запуска, перезапись целиком."""
+
+    def test_rewrite_summary_clears_whole_sheet_and_writes_from_a1(self) -> None:
+        report = _minimal_report()
+        client = FakeSheetsClient(
+            {SUMMARY_SHEET: [[f"старая строка {index}"] for index in range(5)]}
+        )
+
+        plan = rewrite_summary_sheet(report, client=client)
+
+        self.assertEqual(len(client.cleared), 1)
+        sheet, clear_range = client.cleared[0]
+        self.assertEqual(sheet, SUMMARY_SHEET)
+        self.assertTrue(clear_range.startswith("A1:"))
+        self.assertEqual(
+            [item[:2] for item in client.writes], [(SUMMARY_SHEET, "A1")]
+        )
+        grid = client.sheets[SUMMARY_SHEET]
+        self.assertEqual(grid[0][0], SUMMARY_TITLE)
+        self.assertEqual(len(grid[0]), plan.columns)
+        self.assertEqual(len(grid), plan.rows_to_write)
+        self.assertGreater(plan.rows_to_write, 1)
+        self.assertGreater(plan.columns, 1)
+        self.assertFalse(plan.dry_run)
+
+    def test_rewrite_summary_twice_keeps_row_count(self) -> None:
+        report = _minimal_report()
+        client = FakeSheetsClient({SUMMARY_SHEET: [["старая строка"]]})
+
+        first = rewrite_summary_sheet(report, client=client)
+        rows_after_first = len(client.sheets[SUMMARY_SHEET])
+        second = rewrite_summary_sheet(report, client=client)
+
+        self.assertEqual(len(client.sheets[SUMMARY_SHEET]), rows_after_first)
+        self.assertEqual(second.rows_to_write, first.rows_to_write)
+        self.assertEqual(
+            sum(
+                1
+                for row in client.sheets[SUMMARY_SHEET]
+                if row and row[0] == SUMMARY_TITLE
+            ),
+            1,
+        )
+
+    def test_rewrite_summary_dry_run_does_not_write(self) -> None:
+        report = _minimal_report()
+        client = FakeSheetsClient({SUMMARY_SHEET: [["старая строка"]]})
+        before = [list(row) for row in client.sheets[SUMMARY_SHEET]]
+        messages: list[str] = []
+
+        plan = rewrite_summary_sheet(
+            report, client=client, dry_run=True, log=messages.append
+        )
+
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+        self.assertEqual(client.sheets[SUMMARY_SHEET], before)
+        self.assertTrue(plan.dry_run)
+        self.assertGreater(plan.rows_to_write, 0)
+        self.assertGreater(plan.columns, 0)
+        self.assertTrue(
+            any("строк ×" in text and "столбцов" in text for text in messages)
+        )
+
+
 class SettingsTests(unittest.TestCase):
     def test_defaults_match_the_xlsx_sheet_names(self) -> None:
         settings = load_sheet_settings(env={})
@@ -611,6 +740,418 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings["sheet_calls"], "Позвонить")
         self.assertEqual(settings["timeout"], 12.5)
         self.assertEqual(settings["retries"], 1)
+
+
+class DailyCycleTests(TemporaryStoreTestCase):
+    """Суточный цикл: отметки из листа → SQLite → очистка A2 → новые строки."""
+
+    def test_marks_from_sheet_are_stored_in_sqlite_before_cleaning(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, "Как связались", "WhatsApp")
+        _set_cell(client, 1, "Комментарий", "перезвонить утром")
+
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        self.assertEqual((synced.marks_read, synced.marks_stored), (1, 1))
+        self.assertEqual(client.writes, [])
+        self.assertEqual(client.cleared, [])
+        stored = self.contact_store.get_mark("mk-1")
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["contact_status"], "whatsapp")
+        self.assertEqual(stored["comment"], "перезвонить утром")
+        self.assertEqual(stored["work_date"], DAY.isoformat())
+
+    def test_empty_sheet_cell_does_not_erase_saved_mark(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, "Как связались", "Telegram")
+        _set_cell(client, 1, "Следующее действие", "перезвонить")
+        read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        _set_cell(client, 1, "Как связались", "")
+        _set_cell(client, 1, "Следующее действие", "")
+        read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        stored = self.contact_store.get_mark("mk-1")
+        self.assertEqual(stored["contact_status"], "telegram")
+        self.assertEqual(stored["next_action"], "перезвонить")
+
+    def test_rewrite_clears_only_from_a2_and_keeps_header(self) -> None:
+        first = _minimal_report(calls=(_call(),))
+        client = _flat_client(first)
+        _set_cell(client, 1, "Комментарий", "пометка")
+        headers = list(call_sheet_header())
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+        second = _minimal_report(
+            calls=(
+                _call(row_no=1, mark_key="mk-1"),
+                _call(row_no=2, mark_key="mk-2", client_key="79002223344"),
+            )
+        )
+
+        plan = rewrite_call_sheet(
+            second,
+            client=client,
+            contact_store=self.contact_store,
+            synced=synced,
+        )
+
+        expected_clear = f"A2:{column_letter(len(headers))}2"
+        self.assertEqual(client.cleared, [(CALL_SHEET, expected_clear)])
+        self.assertEqual(client.writes[0][1], "A2")
+        grid = client.sheets[CALL_SHEET]
+        self.assertEqual(grid[0], headers)
+        self.assertEqual(len(grid), 3)
+        self.assertEqual(plan.rows_to_clear, 1)
+        self.assertEqual(plan.rows_to_write, 2)
+        self.assertFalse(plan.dry_run)
+        self.assertEqual(plan.marks_read, 1)
+        self.assertEqual(plan.marks_stored, 1)
+
+    def test_dry_run_shows_plan_and_does_not_touch_sheet(self) -> None:
+        first = _minimal_report(calls=(_call(),))
+        client = _flat_client(first)
+        _set_cell(client, 1, "Комментарий", "пометка")
+        before = [list(row) for row in client.sheets[CALL_SHEET]]
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+        second = _minimal_report(
+            calls=(
+                _call(row_no=1, mark_key="mk-1"),
+                _call(row_no=2, mark_key="mk-2", client_key="79002223344"),
+            )
+        )
+        messages: list[str] = []
+
+        plan = rewrite_call_sheet(
+            second,
+            client=client,
+            contact_store=self.contact_store,
+            synced=synced,
+            dry_run=True,
+            log=messages.append,
+        )
+
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+        self.assertEqual(client.sheets[CALL_SHEET], before)
+        self.assertTrue(plan.dry_run)
+        self.assertEqual(plan.rows_to_clear, 1)
+        self.assertEqual(plan.rows_to_write, 2)
+        self.assertTrue(any("пробный запуск" in text for text in messages))
+
+    def test_mark_without_mark_key_stops_before_cleaning(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, "mark_key", "")
+        _set_cell(client, 1, "Как связались", "звонок")
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            read_call_sheet_marks(
+                client,
+                contact_store=self.contact_store,
+                company_id=COMPANY,
+                work_date=DAY,
+            )
+
+        self.assertIn("mark_key", str(caught.exception))
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+    def test_missing_mark_columns_stops_before_cleaning(self) -> None:
+        headers = [name for name in call_sheet_header() if name != "mark_key"]
+        client = FakeSheetsClient({CALL_SHEET: [headers, [""] * len(headers)]})
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            read_call_sheet_marks(
+                client,
+                contact_store=self.contact_store,
+                company_id=COMPANY,
+                work_date=DAY,
+            )
+
+        self.assertIn("mark_key", str(caught.exception))
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+    def test_mark_columns_without_key_column_stop_before_cleaning(self) -> None:
+        headers = [name for name in call_sheet_header() if name != "client_key"]
+        row = [""] * len(headers)
+        row[0] = "Анна"
+        row[headers.index("Как связались")] = "звонок"
+        client = FakeSheetsClient({CALL_SHEET: [headers, row]})
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            read_call_sheet_marks(
+                client,
+                contact_store=self.contact_store,
+                company_id=COMPANY,
+                work_date=DAY,
+            )
+
+        self.assertIn("client_key", str(caught.exception))
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+    def test_not_saved_marks_stop_before_cleaning(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, "Как связались", "WhatsApp")
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            read_call_sheet_marks(
+                client,
+                contact_store=_DeafStore(),
+                company_id=COMPANY,
+                work_date=DAY,
+            )
+        self.assertIn("не сохранены", str(caught.exception))
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+        synced = SheetMarksSync(
+            company_id=COMPANY,
+            sheet=CALL_SHEET,
+            rows_read=2,
+            marks_read=2,
+            marks_stored=1,
+        )
+        with self.assertRaises(DailyReportSheetsError) as rewrite_error:
+            rewrite_call_sheet(
+                report,
+                client=client,
+                contact_store=self.contact_store,
+                synced=synced,
+            )
+        self.assertIn("не сохранены", str(rewrite_error.exception))
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+    def test_flat_sheet_rewrite_has_no_release_blocks(self) -> None:
+        first = _minimal_report(calls=(_call(),))
+        client = _flat_client(first)
+        _set_cell(client, 1, "Комментарий", "пометка")
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+        second = _minimal_report(
+            calls=(
+                _call(row_no=1, mark_key="mk-1"),
+                _call(row_no=2, mark_key="mk-2", client_key="79002223344"),
+            )
+        )
+
+        rewrite_call_sheet(
+            second,
+            client=client,
+            contact_store=self.contact_store,
+            synced=synced,
+        )
+
+        grid = client.sheets[CALL_SHEET]
+        self.assertEqual(grid[0], list(call_sheet_header()))
+        self.assertEqual(len(grid), 3)
+        self.assertFalse(any(row and row[0] == CALL_TITLE for row in grid))
+        self.assertFalse(any(row and row[0] == "Дата работы" for row in grid))
+
+    def test_empty_sheet_gets_header_in_row_one(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = FakeSheetsClient()
+        headers = list(call_sheet_header())
+
+        plan = rewrite_call_sheet(
+            report,
+            client=client,
+            contact_store=self.contact_store,
+            synced=SheetMarksSync(
+                company_id=COMPANY,
+                sheet=CALL_SHEET,
+                rows_read=0,
+                marks_read=0,
+                marks_stored=0,
+            ),
+        )
+
+        self.assertEqual([item[:2] for item in client.writes], [(CALL_SHEET, "A1")])
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.sheets[CALL_SHEET][0], headers)
+        self.assertEqual(plan.rows_to_write, 1)
+        self.assertFalse(plan.reset_sheet)
+
+    def test_block_layout_is_not_cleared(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = FakeSheetsClient({CALL_SHEET: [["Дата работы", "18.11.2026"]]})
+        synced = SheetMarksSync(
+            company_id=COMPANY,
+            sheet=CALL_SHEET,
+            rows_read=1,
+            marks_read=0,
+            marks_stored=0,
+        )
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            rewrite_call_sheet(
+                report,
+                client=client,
+                contact_store=self.contact_store,
+                synced=synced,
+            )
+
+        self.assertIn("не плоский", str(caught.exception))
+        self.assertIn("--reset-sheet", str(caught.exception))
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+    def test_block_sheet_with_marks_is_kept_without_reset_flag(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _block_client(report)
+        before = [list(row) for row in client.sheets[CALL_SHEET]]
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        self.assertEqual((synced.marks_read, synced.marks_stored), (1, 1))
+        self.assertEqual(
+            self.contact_store.get_mark("mk-1")["contact_status"], "call"
+        )
+        with self.assertRaises(DailyReportSheetsError):
+            rewrite_call_sheet(
+                report,
+                client=client,
+                contact_store=self.contact_store,
+                synced=synced,
+            )
+
+        self.assertEqual(client.sheets[CALL_SHEET], before)
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+    def test_reset_sheet_turns_block_into_flat_layout(self) -> None:
+        first = _minimal_report(calls=(_call(),))
+        client = _block_client(first)
+        before = [list(row) for row in client.sheets[CALL_SHEET]]
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+        report = _minimal_report(
+            calls=(
+                _call(row_no=1, mark_key="mk-1"),
+                _call(row_no=2, mark_key="mk-2", client_key="79002223344"),
+            )
+        )
+        headers = list(call_sheet_header())
+        messages: list[str] = []
+
+        plan = rewrite_call_sheet(
+            report,
+            client=client,
+            contact_store=self.contact_store,
+            synced=synced,
+            reset_sheet=True,
+            log=messages.append,
+        )
+
+        expected_clear = f"A1:{column_letter(len(headers))}{len(before)}"
+        self.assertEqual(client.cleared, [(CALL_SHEET, expected_clear)])
+        self.assertEqual([item[:2] for item in client.writes], [(CALL_SHEET, "A1")])
+        grid = client.sheets[CALL_SHEET]
+        self.assertEqual(grid[0], headers)
+        self.assertEqual(len(grid), 3)
+        self.assertTrue(plan.reset_sheet)
+        self.assertEqual(plan.rows_to_clear, len(before))
+        self.assertEqual(plan.rows_to_write, 2)
+        self.assertTrue(
+            any("прочитано 1, сохранено в SQLite 1" in text for text in messages)
+        )
+
+    def test_reset_sheet_dry_run_does_not_write(self) -> None:
+        first = _minimal_report(calls=(_call(),))
+        client = _block_client(first)
+        before = [list(row) for row in client.sheets[CALL_SHEET]]
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+        messages: list[str] = []
+
+        plan = rewrite_call_sheet(
+            first,
+            client=client,
+            contact_store=self.contact_store,
+            synced=synced,
+            reset_sheet=True,
+            dry_run=True,
+            log=messages.append,
+        )
+
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+        self.assertEqual(client.sheets[CALL_SHEET], before)
+        self.assertTrue(plan.reset_sheet)
+        self.assertTrue(any("сброс формата" in text for text in messages))
+        self.assertTrue(any("шапка" in text for text in messages))
+
+    def test_reset_sheet_stops_when_marks_do_not_match(self) -> None:
+        first = _minimal_report(calls=(_call(),))
+        client = _block_client(first)
+        before = [list(row) for row in client.sheets[CALL_SHEET]]
+        synced = SheetMarksSync(
+            company_id=COMPANY,
+            sheet=CALL_SHEET,
+            rows_read=len(before),
+            marks_read=2,
+            marks_stored=1,
+        )
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            rewrite_call_sheet(
+                first,
+                client=client,
+                contact_store=self.contact_store,
+                synced=synced,
+                reset_sheet=True,
+            )
+
+        self.assertIn("не сохранены", str(caught.exception))
+        self.assertEqual(client.sheets[CALL_SHEET], before)
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
 
 
 if __name__ == "__main__":
