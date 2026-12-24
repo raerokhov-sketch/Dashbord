@@ -693,7 +693,7 @@ class MainFormatTests(unittest.TestCase):
         self.assertIn("нет доступа к таблице", stdout)
         self.assertIn("Ошибка Google Таблиц по филиалу 78021", stderr)
 
-    def test_both_with_google_error_keeps_xlsx_exit_code(self) -> None:
+    def test_both_with_google_error_keeps_xlsx_and_returns_4(self) -> None:
         seen: list[str] = []
 
         def builder(company_id, work_date, **kwargs):
@@ -709,9 +709,11 @@ class MainFormatTests(unittest.TestCase):
             ["--company", "78021", "--format", "both"], builder
         )
 
-        self.assertEqual(code, cli.EXIT_OK)
+        self.assertEqual(code, cli.EXIT_SHEETS)
         self.assertEqual(seen, ["both"])
         self.assertIn("Отчёт_78021_", stdout)
+        self.assertIn("Ошибки Google Таблиц", stdout)
+        self.assertIn("Google недоступен", stdout)
 
     def test_build_error_and_google_error_is_not_only_sheets(self) -> None:
         def builder(company_id, work_date, **kwargs):
@@ -1028,6 +1030,7 @@ class DailyCycleGoogleWriteTests(unittest.TestCase):
         dry_run: bool,
         client,
         expect_error: type[BaseException] | None = None,
+        sheet_settings: dict[str, str] | None = None,
     ):
         day = date(2026, 11, 18)
         registry = AdminRegistry(
@@ -1039,7 +1042,7 @@ class DailyCycleGoogleWriteTests(unittest.TestCase):
         paused = SimpleNamespace(
             excluded_keys=frozenset(), callbacks_due=frozenset()
         )
-        settings = {
+        settings = sheet_settings or {
             "sheet_calls": CALL_SHEET,
             "sheet_summary": SUMMARY_SHEET,
         }
@@ -1165,6 +1168,25 @@ class DailyCycleGoogleWriteTests(unittest.TestCase):
                 ),
                 1,
             )
+
+    def test_same_sheet_names_stop_before_write(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = _CycleSheetsClient({CALL_SHEET: [], SUMMARY_SHEET: []})
+
+            error = self._run_cycle(
+                directory,
+                dry_run=False,
+                client=client,
+                expect_error=cli.BranchReportError,
+                sheet_settings={
+                    "sheet_calls": "Сводка",
+                    "sheet_summary": "Сводка",
+                },
+            )
+
+            self.assertIn("разные названия", str(error))
+            self.assertEqual(client.writes, [])
+            self.assertEqual(client.cleared, [])
 
     def test_summary_write_error_keeps_calls_sheet_written(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

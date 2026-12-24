@@ -305,6 +305,24 @@ class SheetCompositionTests(TemporaryStoreTestCase):
         self.assertEqual(headers[-1], "schema_version")
         self.assertEqual(len(headers), 26)
 
+    def test_same_sheet_names_fail_before_writing(self) -> None:
+        client = FakeSheetsClient()
+        report = _minimal_report(calls=(_call(),))
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            write_daily_report_sheets(
+                report,
+                client=client,
+                sheet_summary="Кого позвать",
+                sheet_calls="Кого позвать",
+                contact_store=self.contact_store,
+            )
+
+        self.assertIn("разные названия", str(caught.exception))
+        self.assertEqual(client.writes, [])
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.sheets, {})
+
 
 class RepeatRunTests(TemporaryStoreTestCase):
     def test_same_release_overwrites_without_duplicates(self) -> None:
@@ -694,6 +712,20 @@ class SummarySheetCycleTests(TemporaryStoreTestCase):
             1,
         )
 
+    def test_rewrite_summary_header_has_release_fields(self) -> None:
+        report = _minimal_report()
+        client = FakeSheetsClient()
+
+        rewrite_summary_sheet(report, client=client)
+
+        grid = client.sheets[SUMMARY_SHEET]
+        date_value = _label_value(grid, "Дата работы")
+        self.assertIn(report.header.work_date_text, date_value)
+        self.assertIn(DAY.strftime("%d.%m.%Y"), date_value)
+        self.assertIn(COMPANY, _label_value(grid, "Филиал"))
+        self.assertEqual(_label_value(grid, "Администратор"), ADMIN.name)
+        self.assertEqual(_label_value(grid, "release_id"), RELEASE)
+
     def test_rewrite_summary_dry_run_does_not_write(self) -> None:
         report = _minimal_report()
         client = FakeSheetsClient({SUMMARY_SHEET: [["старая строка"]]})
@@ -723,6 +755,24 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings["sheet_calls"], CALL_SHEET)
         self.assertEqual(settings["timeout"], 30.0)
         self.assertEqual(settings["retries"], 3)
+
+    def test_branch_spreadsheet_id_is_used_first(self) -> None:
+        env = {
+            "GOOGLE_SPREADSHEET_ID": "common",
+            "GOOGLE_SPREADSHEET_ID_578943": " branch-id ",
+        }
+
+        self.assertEqual(
+            load_sheet_settings(env=env, company_id="578943")["spreadsheet_id"],
+            "branch-id",
+        )
+        self.assertEqual(
+            load_sheet_settings(env=env, company_id="78021")["spreadsheet_id"],
+            "common",
+        )
+        self.assertEqual(
+            load_sheet_settings(env=env)["spreadsheet_id"], "common"
+        )
 
     def test_env_overrides_sheet_names(self) -> None:
         settings = load_sheet_settings(
@@ -951,6 +1001,32 @@ class DailyCycleTests(TemporaryStoreTestCase):
         self.assertIn("не сохранены", str(rewrite_error.exception))
         self.assertEqual(client.cleared, [])
         self.assertEqual(client.writes, [])
+
+    def test_flat_rows_match_call_row_values(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, "Комментарий", "пометка")
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        rewrite_call_sheet(
+            report,
+            client=client,
+            contact_store=self.contact_store,
+            synced=synced,
+        )
+
+        headers = list(call_sheet_header())
+        values = call_row_values(report, report.calls[0])
+        expected = [str(values.get(name) or "") for name in headers]
+        grid = client.sheets[CALL_SHEET]
+        self.assertEqual(grid[0], headers)
+        self.assertEqual(len(grid[1]), len(headers))
+        self.assertEqual(grid[1], expected)
 
     def test_flat_sheet_rewrite_has_no_release_blocks(self) -> None:
         first = _minimal_report(calls=(_call(),))

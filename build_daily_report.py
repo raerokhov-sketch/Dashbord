@@ -9,8 +9,8 @@
 
 Флаг --format: xlsx (по умолчанию, поведение прежнее), sheets (только Google
 Таблицы) или both (сначала XLSX, затем Google Таблицы). Ошибка Google не
-отменяет созданный XLSX и не меняет коды 0/1/2/3; код 4 возвращается, только
-если ошибка Google осталась единственной причиной неудачи (формат sheets).
+отменяет созданный XLSX и не меняет коды 1/2/3; ошибка записи в Google
+Таблицы даёт код 4 (и при both: файл создан, но запуск не успешен).
 
 Один филиал — один XLSX: файлы не объединяются. По умолчанию имя
 «Отчёт_<филиал>_<ГГГГММДД>.xlsx» в корне проекта; для нескольких филиалов
@@ -252,7 +252,8 @@ EXAMPLES = """примеры:
   1 — часть филиалов с ошибкой, остальные отчёты созданы;
   2 — ошибка аргументов (нет валидных филиалов, недопустимые флаги);
   3 — не создан ни один отчёт;
-  4 — единственная ошибка — запись в Google Таблицы (формат sheets).
+  4 — ошибка записи в Google Таблицы: формат sheets или both (при both
+      XLSX создан, но запуск не успешен).
 """
 
 
@@ -811,7 +812,7 @@ def build_report_for_company(
             cycle_settings = (
                 dict(sheets_settings)
                 if sheets_settings is not None
-                else load_sheet_settings()
+                else load_sheet_settings(company_id=company_id)
             )
         except Exception as exc:  # noqa: BLE001 - настройки Google
             raise BranchReportError(
@@ -1270,6 +1271,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             continue
         created.append(result)
+        if result.sheets_error:
+            # «both» с ошибкой Google: XLSX создан, но запуск не успешен —
+            # ошибка попадает в сводку, а код возврата становится 4.
+            sheets_errors.append((company_id, result.sheets_error))
         print(f"=== Филиал {company_id} ===")
         _print_summary(
             result.daily,

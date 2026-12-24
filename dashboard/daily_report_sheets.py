@@ -209,11 +209,18 @@ class DailyReportSheetsError(Exception):
     """Отчёт нельзя записать в Google Таблицы."""
 
 
-def load_sheet_settings(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def load_sheet_settings(
+    env: Mapping[str, str] | None = None,
+    *,
+    company_id: str | None = None,
+) -> dict[str, Any]:
     """Настройки Google-таблицы из окружения (ключ не читается).
 
-    Значения по умолчанию совпадают с `tools/sheets_smoke_test.py`, чтобы
-    дымовой тест и экспорт видели одну таблицу и одни названия листов.
+    ID таблицы филиала берётся из `GOOGLE_SPREADSHEET_ID_<филиал>`; общий
+    `GOOGLE_SPREADSHEET_ID` остаётся запасным значением (обратная
+    совместимость и дымовой тест). Значения по умолчанию совпадают с
+    `tools/sheets_smoke_test.py`, чтобы тест и экспорт видели одни и те же
+    названия листов.
     """
     if env is None:
         load_dotenv(ROOT / ".env")
@@ -225,6 +232,14 @@ def load_sheet_settings(env: Mapping[str, str] | None = None) -> dict[str, Any]:
         value = source.get(name, "")
         text = str(value).strip() if value is not None else ""
         return text or default
+
+    def _spreadsheet_id() -> str:
+        branch = str(company_id or "").strip()
+        if branch:
+            branch_id = _text(f"GOOGLE_SPREADSHEET_ID_{branch}")
+            if branch_id:
+                return branch_id
+        return _text("GOOGLE_SPREADSHEET_ID")
 
     try:
         timeout = float(_text("GOOGLE_SHEETS_TIMEOUT", str(DEFAULT_TIMEOUT)))
@@ -242,7 +257,7 @@ def load_sheet_settings(env: Mapping[str, str] | None = None) -> dict[str, Any]:
         raise SheetsConfigError("GOOGLE_SHEETS_RETRIES не может быть отрицательным.")
     return {
         "service_account_json": _text("GOOGLE_SERVICE_ACCOUNT_JSON"),
-        "spreadsheet_id": _text("GOOGLE_SPREADSHEET_ID"),
+        "spreadsheet_id": _spreadsheet_id(),
         "sheet_summary": _text("GOOGLE_SHEET_SUMMARY", SUMMARY_SHEET),
         "sheet_calls": _text("GOOGLE_SHEET_CALLS", CALL_SHEET),
         "timeout": timeout,
@@ -272,7 +287,11 @@ def write_report_to_sheets(
     `log` получает строки с именем листа, диапазоном clear, диапазоном update
     и ответом API; по умолчанию печатает в вывод скрипта.
     """
-    resolved = dict(settings) if settings is not None else load_sheet_settings()
+    resolved = (
+        dict(settings)
+        if settings is not None
+        else load_sheet_settings(company_id=report.header.company_id)
+    )
     if client is None:
         client = build_sheets_client(resolved)
     write_daily_report_sheets(
