@@ -9,17 +9,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from openpyxl import load_workbook
 
 from dashboard import contact_log
 from dashboard.admin_registry import Administrator
 from dashboard.contact_log import ContactLogStore, default_contact_log_path
 from dashboard.daily_report import (
+    CALL_LINK_COLUMNS,
     CallRow,
     DailyReport,
     GanttRow,
     ReportHeader,
     RevenueBlock,
     RevenueDay,
+    TELEGRAM_COLUMN,
     call_row_values,
     call_sheet_header,
 )
@@ -38,7 +41,11 @@ from dashboard.daily_report_sheets import (
     rewrite_summary_sheet,
     write_daily_report_sheets,
 )
-from dashboard.daily_report_xlsx import CALL_SHEET, SUMMARY_SHEET
+from dashboard.daily_report_xlsx import (
+    CALL_SHEET,
+    SUMMARY_SHEET,
+    write_daily_report_xlsx,
+)
 from dashboard.sheets.schema import column_letter
 
 COMPANY = "78021"
@@ -388,11 +395,15 @@ class SheetCompositionTests(TemporaryStoreTestCase):
         ]
         self.assertEqual(list(grid[header_index + 1])[: len(headers)], expected)
         self.assertEqual(
-            headers[:13],
+            headers[:17],
             [
                 "№",
                 "Клиент",
                 "Телефон",
+                "Позвонить",
+                "WhatsApp",
+                "SMS",
+                TELEGRAM_COLUMN,
                 "Сообщение клиенту",
                 "Категория",
                 "Стадия",
@@ -405,9 +416,51 @@ class SheetCompositionTests(TemporaryStoreTestCase):
                 "Комментарий",
             ],
         )
-        self.assertEqual(headers[13], "release_id")
+        self.assertEqual(headers[17], "release_id")
         self.assertEqual(headers[-1], "schema_version")
-        self.assertEqual(len(headers), 26)
+        self.assertEqual(len(headers), 30)
+    def test_excel_and_google_use_the_same_call_columns(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = FakeSheetsClient()
+        rewrite_call_sheet(
+            report, client=client, contact_store=self.contact_store
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "report.xlsx"
+            write_daily_report_xlsx(report, path)
+            workbook = load_workbook(path)
+            try:
+                calls = workbook[CALL_SHEET]
+                header = next(
+                    calls.iter_rows(
+                        min_row=CALL_HEADER_ROW,
+                        max_row=CALL_HEADER_ROW,
+                        values_only=True,
+                    )
+                )
+                row = next(
+                    calls.iter_rows(
+                        min_row=CALL_DATA_START_ROW,
+                        max_row=CALL_DATA_START_ROW,
+                        values_only=True,
+                    )
+                )
+            finally:
+                workbook.close()
+
+        grid = client.sheets[CALL_SHEET]
+        google_header = grid[CALL_HEADER_ROW - 1]
+        google_row = grid[CALL_DATA_START_ROW - 1]
+        values = call_row_values(report, report.calls[0])
+        self.assertEqual(tuple(header), call_sheet_header())
+        self.assertEqual(google_header, list(call_sheet_header()))
+        for name in CALL_LINK_COLUMNS:
+            index = google_header.index(name)
+            self.assertEqual(row[index], values[name], name)
+            self.assertEqual(google_row[index], values[name], name)
+
+
 
     def test_same_sheet_names_fail_before_writing(self) -> None:
         client = FakeSheetsClient()
@@ -1255,6 +1308,78 @@ class DailyCycleTests(TemporaryStoreTestCase):
         )
         self.assertEqual(client.cleared, [])
         self.assertEqual(client.writes, [])
+    def test_link_columns_do_not_hide_marks(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, "Как связались", "WhatsApp")
+        _set_cell(client, 1, "Комментарий", "пометка")
+
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        self.assertEqual((synced.marks_read, synced.marks_stored), (1, 1))
+        saved = self.contact_store.get_mark("mk-1")
+        self.assertEqual(saved["contact_status"], "whatsapp")
+        self.assertEqual(saved["comment"], "пометка")
+
+    def test_links_are_written_as_values_next_to_phone_and_message(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+
+        rewrite_call_sheet(
+            report, client=client, contact_store=self.contact_store
+        )
+
+        headers = list(call_sheet_header())
+        row = client.sheets[CALL_SHEET][CALL_DATA_START_ROW - 1]
+        values = call_row_values(report, report.calls[0])
+        self.assertEqual(len(row), len(headers))
+        self.assertEqual(row[headers.index("Телефон")], "79001112233")
+        self.assertEqual(row[headers.index("Позвонить")], "tel:+79001112233")
+        self.assertEqual(
+            row[headers.index(TELEGRAM_COLUMN)], "https://t.me/+79001112233"
+        )
+        for name, prefix in (
+            ("WhatsApp", "https://wa.me/79001112233?text="),
+            ("SMS", "sms:+79001112233?&body="),
+        ):
+            self.assertTrue(row[headers.index(name)].startswith(prefix), name)
+            self.assertNotIn(" ", row[headers.index(name)])
+        for name in CALL_LINK_COLUMNS:
+            # Ссылки пишутся значениями: формула HYPERLINK не нужна.
+            self.assertFalse(row[headers.index(name)].startswith("="), name)
+        self.assertEqual(
+            row[headers.index("Сообщение клиенту")], report.calls[0].message
+        )
+        self.assertEqual(row, [str(values.get(name) or "") for name in headers])
+
+    def test_clear_and_header_ranges_cover_every_header_column(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        headers = list(call_sheet_header())
+        last_column = column_letter(len(headers))
+
+        plan = rewrite_call_sheet(
+            report, client=client, contact_store=self.contact_store
+        )
+
+        self.assertEqual(len(headers), 30)
+        self.assertEqual(plan.header_range, f"A1:{last_column}{CALL_HEADER_ROW}")
+        self.assertEqual(
+            plan.data_range,
+            f"A{CALL_DATA_START_ROW}:{last_column}{CALL_DATA_START_ROW}",
+        )
+        self.assertEqual(
+            plan.clear_range,
+            f"A{CALL_DATA_START_ROW}:{last_column}{CALL_DATA_START_ROW}",
+        )
+        self.assertEqual(len(client.writes[-1][2][0]), len(headers))
+
+
 
     def test_sheet_without_mark_key_stops_and_stays_untouched(self) -> None:
         report = _minimal_report(calls=(_call(),))

@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 from dashboard.admin_registry import Administrator
 from dashboard.admin_task import AdminTask, build_admin_task
 from dashboard.analytics import Appointment
+from dashboard.contact_store import channel_link
 from dashboard.daily_invite import daily_text_views
 from dashboard.discount_policy import (
     DiscountRules,
@@ -904,10 +905,23 @@ SUMMARY_FIELDS = (
     "Послезавтра",
 )
 
+# Столбцы-ссылки: по ячейке на канал, чтобы ссылку можно было открыть долгим
+# нажатием на телефоне. Подпись Telegram — предупреждение, а не ошибка: ссылка
+# по номеру откроется, только если номер привязан к Telegram и клиент разрешил
+# поиск по номеру. Ссылки собирают существующие функции `contact_store`.
+TELEGRAM_COLUMN = "Telegram (может не открыться)"
+CALL_LINK_COLUMNS = (
+    "Позвонить",
+    "WhatsApp",
+    "SMS",
+    TELEGRAM_COLUMN,
+)
+
 CALL_SYSTEM_COLUMNS = (
     "№",
     "Клиент",
     "Телефон",
+    *CALL_LINK_COLUMNS,
     "Сообщение клиенту",
     "Категория",
     "Стадия",
@@ -954,6 +968,13 @@ def call_row_values(report: DailyReport, row: CallRow) -> dict[str, Any]:
         "№": row.row_no,
         "Клиент": row.client_name or "имя не указано",
         "Телефон": row.phone,
+        # Ссылки собирают существующие функции `contact_store`: нормализация
+        # номера одна на проект, текст сообщения кодируется внутри ссылки и
+        # остаётся отдельной ячейкой для копирования долгим нажатием.
+        "Позвонить": channel_link("звонок", row.phone),
+        "WhatsApp": channel_link("WhatsApp", row.phone, text=row.message),
+        "SMS": channel_link("SMS", row.phone, text=row.message),
+        TELEGRAM_COLUMN: channel_link("Telegram", row.phone),
         "Сообщение клиенту": row.message,
         "Категория": row.category,
         "Стадия": row.stage,

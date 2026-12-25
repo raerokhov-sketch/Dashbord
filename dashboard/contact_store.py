@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
+from urllib.parse import quote
 
 from dashboard.contact_log import default_contact_log_path
 from dashboard.visit_history import normalize_client_key
@@ -149,10 +150,17 @@ def phone_digits(value: Any) -> str:
 
 
 def _normalized_phone(value: Any) -> str:
-    """11 цифр вида «7XXXXXXXXXX» или пустая строка."""
+    """11 цифр вида «7XXXXXXXXXX» или пустая строка.
+
+    В таблице номер может быть записан без «+» и без кода страны
+    (`9257951794`): десять цифр, начинающихся с «9», дополняются «7».
+    Остальные номера — как есть: 11 цифр или пустая строка.
+    """
     digits = phone_digits(value)
     if len(digits) == 11 and digits[0] in "78":
         return "7" + digits[1:]
+    if len(digits) == 10 and digits[0] == "9":
+        return "7" + digits
     return digits if len(digits) == 11 else ""
 
 
@@ -177,24 +185,77 @@ def phone_for_tel(value: Any) -> str:
     return f"+{digits}" if digits else ""
 
 
-def whatsapp_link(value: Any) -> str:
-    """Ссылка WhatsApp по номеру: `https://wa.me/79309796210` (без плюса)."""
+def whatsapp_link(value: Any, text: Any = "") -> str:
+    """Ссылка WhatsApp по номеру: `https://wa.me/79309796210` (без плюса).
+
+    Готовый текст сообщения передаётся параметром `text` и кодируется
+    `urllib.parse.quote`; пустой текст оставляет ссылку без `?text=`.
+    """
     digits = _normalized_phone(value)
-    return f"https://wa.me/{digits}" if digits else ""
+    if not digits:
+        return ""
+    link = f"https://wa.me/{digits}"
+    body = _text(text)
+    return f"{link}?text={quote(body, safe='')}" if body else link
 
 
-def channel_link(channel: Any, phone: Any, *, telegram: str = "") -> str:
+def sms_link(value: Any, text: Any = "") -> str:
+    """Ссылка SMS по номеру: `sms:+79309796210?&body=<текст>`.
+
+    Нормализация номера та же, что у `whatsapp_link`: только цифры, 11 знаков,
+    первая «7». Текст кодируется `urllib.parse.quote`. Пустой или некорректный
+    номер — пустая строка, пустой текст — ссылка без `body`.
+    """
+    digits = _normalized_phone(value)
+    if not digits:
+        return ""
+    body = _text(text)
+    if not body:
+        return f"sms:+{digits}"
+    return f"sms:+{digits}?&body={quote(body, safe='')}"
+
+
+def telegram_link(value: Any) -> str:
+    """Ссылка Telegram по номеру: `https://t.me/+79309796210`.
+
+    Откроется, только если номер привязан к Telegram и клиент разрешил поиск
+    по номеру: ответ «Contact not found» — ожидаемое поведение, не ошибка.
+    """
+    digits = _normalized_phone(value)
+    return f"https://t.me/+{digits}" if digits else ""
+
+
+# Названия каналов для ссылок: те же слова, что в отчёте и интерфейсе.
+CALL_CHANNEL_NAMES = frozenset({"звонок", "позвонить", "call", "tel"})
+SMS_CHANNEL_NAMES = frozenset({"sms", "смс"})
+
+
+def channel_link(
+    channel: Any,
+    phone: Any,
+    *,
+    telegram: str = "",
+    text: Any = "",
+) -> str:
     """Ссылка для канала связи; пустая строка — канал без ссылки.
 
-    WhatsApp открывается по номеру (`wa.me`), Telegram — только по username:
-    в наших данных username нет, поэтому Telegram остаётся текстом, пока его
-    не передали явно. Звонок и неизвестный канал — без ссылки.
+    Звонок → `tel:+79…`, WhatsApp → `wa.me`, SMS → `sms:+79…`,
+    Telegram → `t.me`. Готовый текст сообщения (`text`) подставляется в
+    WhatsApp и SMS и кодируется внутри; Telegram открывается по username, а без
+    username — по номеру (`https://t.me/+79…`). Неизвестный канал и пустой
+    номер — без ссылки.
     """
     name = _text(channel).lower()
+    if name in CALL_CHANNEL_NAMES:
+        digits = phone_for_tel(phone)
+        return f"tel:{digits}" if digits else ""
     if name == "whatsapp":
-        return whatsapp_link(phone)
-    if name == "telegram" and _text(telegram):
-        return f"https://t.me/{_text(telegram).lstrip('@')}"
+        return whatsapp_link(phone, text)
+    if name in SMS_CHANNEL_NAMES:
+        return sms_link(phone, text)
+    if name == "telegram":
+        username = _text(telegram).lstrip("@")
+        return f"https://t.me/{username}" if username else telegram_link(phone)
     return ""
 
 

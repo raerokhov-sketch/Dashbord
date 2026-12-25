@@ -50,6 +50,7 @@ from dashboard.admin_registry import (
 from dashboard.daily_report import (
     ACTIVE_NOTE,
     CALL_ADMIN_COLUMNS,
+    CALL_LINK_COLUMNS,
     CALL_NOTE,
     CALL_TECHNICAL_COLUMNS,
     CONTACT_CHANNELS,
@@ -63,6 +64,7 @@ from dashboard.daily_report import (
     NO_DATA,
     RECONCILE_LIMITS_NOTE,
     REVENUE_NOTE,
+    TELEGRAM_COLUMN,
     call_sheet_header,
     call_row_values,
 )
@@ -112,6 +114,9 @@ BORDER_THIN = Border(
 MONEY_FORMAT = '#,##0" ₽"'
 DATE_FORMAT = "DD.MM.YYYY"
 WRAP_TOP = Alignment(vertical="top", wrap_text=True)
+# Столбцы-ссылки в Excel не переносятся: адрес wa.me с текстом сообщения длиной
+# в несколько сотен знаков иначе растягивает строку на десятки строк.
+LINK_TOP = Alignment(vertical="top")
 
 # Ширины столбцов листа «Сводка» (сверено с правкой в Excel): B–G узкие под
 # числа и короткие подписи, H–J шире под суммы и прогноз. Ширина в Excel одна
@@ -727,7 +732,7 @@ def _write_call_sheet(ws: Worksheet, report: DailyReport) -> None:
         for name, column in column_of.items():
             cell = ws.cell(row=data_row, column=column, value=values.get(name))
             cell.border = BORDER_THIN
-            cell.alignment = WRAP_TOP
+            cell.alignment = LINK_TOP if name in CALL_LINK_COLUMNS else WRAP_TOP
             if name in EDITABLE_CALL_COLUMNS:
                 cell.fill = FILL_ADMIN_COLUMN
                 cell.protection = Protection(locked=False)
@@ -755,6 +760,10 @@ def _column_width(name: str) -> int:
         "№": 5,
         "Клиент": 22,
         "Телефон": 16,
+        "Позвонить": 22,
+        "WhatsApp": 30,
+        "SMS": 30,
+        TELEGRAM_COLUMN: 26,
         "Сообщение клиенту": 55,
         "Категория": 18,
         "Стадия": 14,

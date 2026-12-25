@@ -10,12 +10,17 @@ from pathlib import Path
 from dashboard.contact_store import (
     CallbackDue,
     ContactStoreError,
+    channel_link,
     exclusions,
     import_report_rows,
     last_contact,
     mask_phone,
+    phone_for_tel,
     record_event,
     record_events,
+    sms_link,
+    telegram_link,
+    whatsapp_link,
 )
 from contact_store_fixture import (
     PRODUCTION_DATA,
@@ -526,3 +531,71 @@ class TaskClientsCase(ContactStoreCase):
         self.assertIn("пауза 21 дн.", result.reason("79309796218"))
         self.assertIn("ждём перезвона", result.reason("79309796210"))
         self.assertEqual(result.callbacks_due, {})
+
+
+class ContactLinkTests(unittest.TestCase):
+    """Ссылки каналов: одна нормализация номера, текст сообщения кодируется."""
+
+    PHONE = "79257951794"
+
+    def test_same_number_in_different_notations_gives_one_link(self) -> None:
+        for phone in (
+            "79257951794",
+            "89257951794",
+            "9257951794",
+            "+7 925 795-17-94",
+            "7(925)795-17-94",
+        ):
+            with self.subTest(phone=phone):
+                self.assertEqual(phone_for_tel(phone), "+79257951794")
+                self.assertEqual(whatsapp_link(phone), "https://wa.me/79257951794")
+                self.assertEqual(sms_link(phone), "sms:+79257951794")
+                self.assertEqual(telegram_link(phone), "https://t.me/+79257951794")
+                self.assertEqual(
+                    channel_link("Telegram", phone), "https://t.me/+79257951794"
+                )
+
+    def test_plus_is_kept_only_where_the_scheme_needs_it(self) -> None:
+        self.assertEqual(channel_link("звонок", self.PHONE), "tel:+79257951794")
+        self.assertEqual(channel_link("SMS", self.PHONE), "sms:+79257951794")
+        self.assertEqual(
+            channel_link("WhatsApp", self.PHONE), "https://wa.me/79257951794"
+        )
+        self.assertEqual(
+            channel_link("Telegram", self.PHONE), "https://t.me/+79257951794"
+        )
+
+    def test_message_is_encoded_and_the_source_text_does_not_change(self) -> None:
+        message = "Здравствуйте! Есть окно 18.11 в 10:00, скидка 10% — ждём?"
+
+        whatsapp = channel_link("WhatsApp", self.PHONE, text=message)
+        sms = channel_link("SMS", self.PHONE, text=message)
+
+        self.assertTrue(whatsapp.startswith("https://wa.me/79257951794?text="))
+        self.assertTrue(sms.startswith("sms:+79257951794?&body="))
+        for link in (whatsapp, sms):
+            self.assertIn("%D0%97", link)  # «З» в UTF-8
+            self.assertNotIn(" ", link)
+            self.assertNotIn("!", link)
+        self.assertEqual(
+            message, "Здравствуйте! Есть окно 18.11 в 10:00, скидка 10% — ждём?"
+        )
+
+    def test_empty_or_wrong_number_gives_empty_link(self) -> None:
+        numbers = ("", None, "   ", "12345", "7925795179", "792579517940", "нет")
+        for phone in numbers:
+            with self.subTest(phone=phone):
+                self.assertEqual(phone_for_tel(phone), "")
+                self.assertEqual(whatsapp_link(phone), "")
+                self.assertEqual(sms_link(phone, "текст"), "")
+                self.assertEqual(telegram_link(phone), "")
+                self.assertEqual(channel_link("WhatsApp", phone, text="текст"), "")
+
+    def test_telegram_username_wins_over_number(self) -> None:
+        self.assertEqual(
+            channel_link("Telegram", self.PHONE, telegram="@client"),
+            "https://t.me/client",
+        )
+
+    def test_unknown_channel_has_no_link(self) -> None:
+        self.assertEqual(channel_link("голубь", self.PHONE), "")

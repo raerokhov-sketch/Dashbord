@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from dashboard.admin_registry import Administrator
 from dashboard.analytics import Appointment
 from dashboard.daily_report import (
+    CALL_LINK_COLUMNS,
     CONTACT_CHANNELS,
     FORECAST_NOT_READY,
     NEXT_ACTIONS,
     NEXT_ACTION_NEW_STATE,
     NO_DATA,
+    TELEGRAM_COLUMN,
     build_call_rows,
     build_daily_report,
     build_gantt_rows,
@@ -231,6 +235,13 @@ def rules() -> DiscountRules:
         cold_mid_discount=DiscountRule(15),
         cold_low_discount=DiscountRule(20),
     )
+
+
+def report_stub(**header: object):
+    """Заглушка отчёта: `call_row_values` нужна только шапка выпуска."""
+    fields = {"release_id": "DR-1", "task_id": "t", "company_id": COMPANY}
+    fields.update(header)
+    return type("Stub", (), {"header": type("Header", (), fields)})()
 
 
 class ReleaseIdTests(unittest.TestCase):
@@ -579,6 +590,73 @@ class CallRowTests(unittest.TestCase):
             "mark_key",
         ):
             self.assertIn(name, header)
+
+    def test_link_columns_stand_next_to_the_phone(self) -> None:
+        header = list(call_sheet_header())
+
+        self.assertEqual(
+            header[:8],
+            [
+                "№",
+                "Клиент",
+                "Телефон",
+                *CALL_LINK_COLUMNS,
+                "Сообщение клиенту",
+            ],
+        )
+        # Существующие столбцы не переименованы и не переставлены.
+        self.assertEqual(
+            header[8:12], ["Категория", "Стадия", "Сегмент", "Мастер"]
+        )
+        self.assertEqual(header[12], "Окно")
+        self.assertEqual(
+            header[13:17],
+            [
+                "Как связались",
+                "Следующее действие",
+                "Когда перезвонить",
+                "Комментарий",
+            ],
+        )
+        self.assertEqual(header[17], "release_id")
+        self.assertEqual(header[-1], "schema_version")
+        self.assertEqual(len(header), 30)
+
+    def test_row_links_are_built_from_phone_and_message(self) -> None:
+        result = invite_result(window_card(others=(invitee(),)))
+        rows = build_call_rows(
+            result=result, day=DAY, company_id=COMPANY, rules=rules()
+        )
+        row = rows[0]
+
+        values = call_row_values(report_stub(), row)
+
+        self.assertEqual(values["Телефон"], "79161234567")
+        self.assertEqual(values["Позвонить"], "tel:+79161234567")
+        self.assertEqual(values[TELEGRAM_COLUMN], "https://t.me/+79161234567")
+        self.assertEqual(
+            values["WhatsApp"],
+            "https://wa.me/79161234567?text=" + quote(row.message, safe=""),
+        )
+        self.assertEqual(
+            values["SMS"],
+            "sms:+79161234567?&body=" + quote(row.message, safe=""),
+        )
+        self.assertEqual(values["Сообщение клиенту"], row.message)
+
+    def test_empty_phone_gives_empty_links(self) -> None:
+        result = invite_result(window_card(others=(invitee(),)))
+        rows = build_call_rows(
+            result=result, day=DAY, company_id=COMPANY, rules=rules()
+        )
+        row = replace(rows[0], client_key="", message="")
+
+        values = call_row_values(report_stub(), row)
+
+        self.assertEqual(values["Телефон"], "")
+        for name in CALL_LINK_COLUMNS:
+            self.assertEqual(values[name], "", name)
+        self.assertEqual(values["Сообщение клиенту"], "")
 
 
 class SelectionListsTests(unittest.TestCase):
