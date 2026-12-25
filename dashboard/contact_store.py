@@ -185,18 +185,30 @@ def phone_for_tel(value: Any) -> str:
     return f"+{digits}" if digits else ""
 
 
+# Предел длины ссылки WhatsApp с закодированным сообщением: выше него ссылка
+# строится без `text`, чтобы не упираться в лимит длины ячейки таблицы.
+WHATSAPP_TEXT_LIMIT_BYTES = 1800
+
+
 def whatsapp_link(value: Any, text: Any = "") -> str:
     """Ссылка WhatsApp по номеру: `https://wa.me/79309796210` (без плюса).
 
     Готовый текст сообщения передаётся параметром `text` и кодируется
-    `urllib.parse.quote`; пустой текст оставляет ссылку без `?text=`.
+    `urllib.parse.quote`; пустой текст оставляет ссылку без `?text=`. Если
+    закодированная ссылка с текстом длиннее `WHATSAPP_TEXT_LIMIT_BYTES`,
+    возвращается ссылка без `text`: сообщение остаётся в своей ячейке листа.
     """
     digits = _normalized_phone(value)
     if not digits:
         return ""
     link = f"https://wa.me/{digits}"
     body = _text(text)
-    return f"{link}?text={quote(body, safe='')}" if body else link
+    if not body:
+        return link
+    encoded = f"{link}?text={quote(body, safe='')}"
+    if len(encoded.encode("utf-8")) > WHATSAPP_TEXT_LIMIT_BYTES:
+        return link
+    return encoded
 
 
 def sms_link(value: Any, text: Any = "") -> str:
@@ -236,26 +248,33 @@ def channel_link(
     *,
     telegram: str = "",
     text: Any = "",
+    with_links: bool = False,
 ) -> str:
     """Ссылка для канала связи; пустая строка — канал без ссылки.
 
-    Звонок → `tel:+79…`, WhatsApp → `wa.me`, SMS → `sms:+79…`,
-    Telegram → `t.me`. Готовый текст сообщения (`text`) подставляется в
-    WhatsApp и SMS и кодируется внутри; Telegram открывается по username, а без
-    username — по номеру (`https://t.me/+79…`). Неизвестный канал и пустой
-    номер — без ссылки.
+    По умолчанию поведение прежнее (блок «Перезвонить сегодня» и остальные
+    старые вызовы): WhatsApp открывается по номеру (`wa.me`) без текста,
+    Telegram — только по username, звонок и SMS остаются текстом без ссылки.
+    `with_links=True` — ссылки для столбцов листа «Кого позвать»: звонок →
+    `tel:+79…`, WhatsApp → `wa.me` с текстом, SMS → `sms:+79…` с текстом,
+    Telegram → username или `https://t.me/+79…`. Текст сообщения (`text`)
+    подставляется только вместе с `with_links`.
     """
     name = _text(channel).lower()
+    if name == "whatsapp":
+        return whatsapp_link(phone, text if with_links else "")
+    if name == "telegram":
+        username = _text(telegram).lstrip("@")
+        if username:
+            return f"https://t.me/{username}"
+        return telegram_link(phone) if with_links else ""
+    if not with_links:
+        return ""
     if name in CALL_CHANNEL_NAMES:
         digits = phone_for_tel(phone)
         return f"tel:{digits}" if digits else ""
-    if name == "whatsapp":
-        return whatsapp_link(phone, text)
     if name in SMS_CHANNEL_NAMES:
         return sms_link(phone, text)
-    if name == "telegram":
-        username = _text(telegram).lstrip("@")
-        return f"https://t.me/{username}" if username else telegram_link(phone)
     return ""
 
 

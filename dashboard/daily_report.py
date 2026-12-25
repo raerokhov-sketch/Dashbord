@@ -905,10 +905,11 @@ SUMMARY_FIELDS = (
     "Послезавтра",
 )
 
-# Столбцы-ссылки: по ячейке на канал, чтобы ссылку можно было открыть долгим
-# нажатием на телефоне. Подпись Telegram — предупреждение, а не ошибка: ссылка
-# по номеру откроется, только если номер привязан к Telegram и клиент разрешил
-# поиск по номеру. Ссылки собирают существующие функции `contact_store`.
+# Столбцы-ссылки остаются служебными значениями: в Google Таблицах они
+# скрыты, а формула «Открыть» берёт из них ссылку выбранного канала. Пометка
+# Telegram — предупреждение, а не ошибка: ссылка по номеру откроется, только
+# если номер привязан к Telegram и клиент разрешил поиск по номеру. Ссылки
+# собирают существующие функции `contact_store`.
 TELEGRAM_COLUMN = "Telegram (может не открыться)"
 CALL_LINK_COLUMNS = (
     "Позвонить",
@@ -917,10 +918,23 @@ CALL_LINK_COLUMNS = (
     TELEGRAM_COLUMN,
 )
 
+# Один видимый выбор канала вместо четырёх ссылок: «Канал» — отметка
+# администратора (выпадающий список, по умолчанию пусто), «Открыть» — формула
+# листа (в Excel — текст-подсказка).
+CALL_CHANNEL_COLUMN = "Канал"
+CALL_OPEN_COLUMN = "Открыть"
+CALL_OPEN_PROMPT = "Выберите канал"
+CALL_CHANNEL_CHOICES = ("WhatsApp", "Telegram", "Звонок", "SMS")
+# Скрытый столбец со ссылкой для каждого канала из `CALL_CHANNEL_CHOICES`
+# (порядок общий: формула ищет канал и берёт ссылку по той же позиции).
+CALL_CHANNEL_LINK_COLUMNS = ("WhatsApp", TELEGRAM_COLUMN, "Позвонить", "SMS")
+
 CALL_SYSTEM_COLUMNS = (
     "№",
     "Клиент",
     "Телефон",
+    CALL_CHANNEL_COLUMN,
+    CALL_OPEN_COLUMN,
     *CALL_LINK_COLUMNS,
     "Сообщение клиенту",
     "Категория",
@@ -971,10 +985,16 @@ def call_row_values(report: DailyReport, row: CallRow) -> dict[str, Any]:
         # Ссылки собирают существующие функции `contact_store`: нормализация
         # номера одна на проект, текст сообщения кодируется внутри ссылки и
         # остаётся отдельной ячейкой для копирования долгим нажатием.
-        "Позвонить": channel_link("звонок", row.phone),
-        "WhatsApp": channel_link("WhatsApp", row.phone, text=row.message),
-        "SMS": channel_link("SMS", row.phone, text=row.message),
-        TELEGRAM_COLUMN: channel_link("Telegram", row.phone),
+        "Позвонить": channel_link("звонок", row.phone, with_links=True),
+        "WhatsApp": channel_link(
+            "WhatsApp", row.phone, text=row.message, with_links=True
+        ),
+        "SMS": channel_link("SMS", row.phone, text=row.message, with_links=True),
+        TELEGRAM_COLUMN: channel_link("Telegram", row.phone, with_links=True),
+        # «Канал» заполняет администратор; «Открыть» в Google Таблицах —
+        # формула по номеру строки листа, в Excel — текст-подсказка.
+        CALL_CHANNEL_COLUMN: "",
+        CALL_OPEN_COLUMN: CALL_OPEN_PROMPT,
         "Сообщение клиенту": row.message,
         "Категория": row.category,
         "Стадия": row.stage,

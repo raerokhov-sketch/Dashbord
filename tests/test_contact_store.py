@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from urllib.parse import quote
 
 from dashboard.contact_store import (
     CallbackDue,
@@ -552,24 +553,48 @@ class ContactLinkTests(unittest.TestCase):
                 self.assertEqual(sms_link(phone), "sms:+79257951794")
                 self.assertEqual(telegram_link(phone), "https://t.me/+79257951794")
                 self.assertEqual(
-                    channel_link("Telegram", phone), "https://t.me/+79257951794"
+                    channel_link("Telegram", phone, with_links=True),
+                    "https://t.me/+79257951794",
                 )
 
     def test_plus_is_kept_only_where_the_scheme_needs_it(self) -> None:
-        self.assertEqual(channel_link("звонок", self.PHONE), "tel:+79257951794")
-        self.assertEqual(channel_link("SMS", self.PHONE), "sms:+79257951794")
         self.assertEqual(
-            channel_link("WhatsApp", self.PHONE), "https://wa.me/79257951794"
+            channel_link("звонок", self.PHONE, with_links=True),
+            "tel:+79257951794",
         )
         self.assertEqual(
-            channel_link("Telegram", self.PHONE), "https://t.me/+79257951794"
+            channel_link("SMS", self.PHONE, with_links=True),
+            "sms:+79257951794",
+        )
+        self.assertEqual(
+            channel_link("WhatsApp", self.PHONE, with_links=True),
+            "https://wa.me/79257951794",
+        )
+        self.assertEqual(
+            channel_link("Telegram", self.PHONE, with_links=True),
+            "https://t.me/+79257951794",
+        )
+
+    def test_default_behaviour_keeps_callback_block_text(self) -> None:
+        self.assertEqual(channel_link("звонок", self.PHONE), "")
+        self.assertEqual(channel_link("SMS", self.PHONE), "")
+        self.assertEqual(channel_link("Telegram", self.PHONE), "")
+        self.assertEqual(
+            channel_link("WhatsApp", self.PHONE, text="Привет"),
+            "https://wa.me/79257951794",
+        )
+        self.assertEqual(
+            channel_link("Telegram", self.PHONE, telegram="@client"),
+            "https://t.me/client",
         )
 
     def test_message_is_encoded_and_the_source_text_does_not_change(self) -> None:
         message = "Здравствуйте! Есть окно 18.11 в 10:00, скидка 10% — ждём?"
 
-        whatsapp = channel_link("WhatsApp", self.PHONE, text=message)
-        sms = channel_link("SMS", self.PHONE, text=message)
+        whatsapp = channel_link(
+            "WhatsApp", self.PHONE, text=message, with_links=True
+        )
+        sms = channel_link("SMS", self.PHONE, text=message, with_links=True)
 
         self.assertTrue(whatsapp.startswith("https://wa.me/79257951794?text="))
         self.assertTrue(sms.startswith("sms:+79257951794?&body="))
@@ -589,13 +614,40 @@ class ContactLinkTests(unittest.TestCase):
                 self.assertEqual(whatsapp_link(phone), "")
                 self.assertEqual(sms_link(phone, "текст"), "")
                 self.assertEqual(telegram_link(phone), "")
-                self.assertEqual(channel_link("WhatsApp", phone, text="текст"), "")
+                self.assertEqual(
+                    channel_link(
+                        "WhatsApp", phone, text="текст", with_links=True
+                    ),
+                    "",
+                )
 
     def test_telegram_username_wins_over_number(self) -> None:
         self.assertEqual(
             channel_link("Telegram", self.PHONE, telegram="@client"),
             "https://t.me/client",
         )
+        self.assertEqual(
+            channel_link(
+                "Telegram", self.PHONE, telegram="@client", with_links=True
+            ),
+            "https://t.me/client",
+        )
 
     def test_unknown_channel_has_no_link(self) -> None:
         self.assertEqual(channel_link("голубь", self.PHONE), "")
+        self.assertEqual(
+            channel_link("голубь", self.PHONE, with_links=True), ""
+        )
+
+    def test_long_whatsapp_text_gives_link_without_text(self) -> None:
+        short = whatsapp_link(self.PHONE, "Привет")
+        self.assertTrue(short.startswith("https://wa.me/79257951794?text="))
+
+        long_text = "Здравствуйте! Есть удобное время. " * 40
+        link = whatsapp_link(self.PHONE, long_text)
+
+        self.assertEqual(link, "https://wa.me/79257951794")
+        encoded = f"https://wa.me/79257951794?text={quote(long_text, safe='')}"
+        self.assertGreater(len(encoded.encode("utf-8")), 1800)
+        # Остальные каналы не меняются: у SMS текст остаётся в body.
+        self.assertIn("?&body=", sms_link(self.PHONE, long_text))

@@ -12,7 +12,12 @@ from urllib.parse import quote
 from dashboard.admin_registry import Administrator
 from dashboard.analytics import Appointment
 from dashboard.daily_report import (
+    CALL_CHANNEL_CHOICES,
+    CALL_CHANNEL_COLUMN,
+    CALL_CHANNEL_LINK_COLUMNS,
     CALL_LINK_COLUMNS,
+    CALL_OPEN_COLUMN,
+    CALL_OPEN_PROMPT,
     CONTACT_CHANNELS,
     FORECAST_NOT_READY,
     NEXT_ACTIONS,
@@ -595,22 +600,24 @@ class CallRowTests(unittest.TestCase):
         header = list(call_sheet_header())
 
         self.assertEqual(
-            header[:8],
+            header[:10],
             [
                 "№",
                 "Клиент",
                 "Телефон",
+                CALL_CHANNEL_COLUMN,
+                CALL_OPEN_COLUMN,
                 *CALL_LINK_COLUMNS,
                 "Сообщение клиенту",
             ],
         )
         # Существующие столбцы не переименованы и не переставлены.
         self.assertEqual(
-            header[8:12], ["Категория", "Стадия", "Сегмент", "Мастер"]
+            header[10:14], ["Категория", "Стадия", "Сегмент", "Мастер"]
         )
-        self.assertEqual(header[12], "Окно")
+        self.assertEqual(header[14], "Окно")
         self.assertEqual(
-            header[13:17],
+            header[15:19],
             [
                 "Как связались",
                 "Следующее действие",
@@ -618,9 +625,30 @@ class CallRowTests(unittest.TestCase):
                 "Комментарий",
             ],
         )
-        self.assertEqual(header[17], "release_id")
+        self.assertEqual(header[19], "release_id")
         self.assertEqual(header[-1], "schema_version")
-        self.assertEqual(len(header), 30)
+        self.assertEqual(len(header), 32)
+
+    def test_channel_column_is_empty_and_open_is_the_prompt(self) -> None:
+        result = invite_result(window_card(others=(invitee(),)))
+        rows = build_call_rows(
+            result=result, day=DAY, company_id=COMPANY, rules=rules()
+        )
+
+        values = call_row_values(report_stub(), rows[0])
+
+        self.assertEqual(values[CALL_CHANNEL_COLUMN], "")
+        self.assertEqual(values[CALL_OPEN_COLUMN], CALL_OPEN_PROMPT)
+
+    def test_channel_choices_match_the_hidden_link_columns(self) -> None:
+        header = list(call_sheet_header())
+
+        self.assertEqual(
+            CALL_CHANNEL_CHOICES, ("WhatsApp", "Telegram", "Звонок", "SMS")
+        )
+        self.assertEqual(len(CALL_CHANNEL_CHOICES), len(CALL_CHANNEL_LINK_COLUMNS))
+        for name in CALL_CHANNEL_LINK_COLUMNS:
+            self.assertIn(name, header)
 
     def test_row_links_are_built_from_phone_and_message(self) -> None:
         result = invite_result(window_card(others=(invitee(),)))

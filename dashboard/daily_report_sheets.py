@@ -47,6 +47,12 @@ from dotenv import load_dotenv
 from dashboard.contact_log import ContactLogError, ContactLogStore
 from dashboard.daily_report import (
     CALL_ADMIN_COLUMNS,
+    CALL_CHANNEL_CHOICES,
+    CALL_CHANNEL_COLUMN,
+    CALL_CHANNEL_LINK_COLUMNS,
+    CALL_LINK_COLUMNS,
+    CALL_OPEN_COLUMN,
+    CALL_OPEN_PROMPT,
     CALL_TECHNICAL_COLUMNS,
     NO_DATA,
     DailyReport,
@@ -161,20 +167,22 @@ CALL_COLUMN_WIDTHS_PX = {
     0: 36,
     1: 160,
     2: 120,
-    3: 160,
-    4: 320,
-    5: 320,
-    6: 280,
-    7: 330,
-    8: 140,
-    9: 100,
-    10: 120,
-    11: 160,
+    3: 120,
+    4: 160,
+    5: 160,
+    6: 320,
+    7: 320,
+    8: 280,
+    9: 330,
+    10: 140,
+    11: 100,
     12: 120,
-    13: 120,
-    14: 170,
+    13: 160,
+    14: 120,
     15: 120,
-    16: 260,
+    16: 170,
+    17: 120,
+    18: 260,
 }
 CALL_WRAP_COLUMNS = (
     "Сообщение клиенту",
@@ -375,6 +383,7 @@ def write_daily_report_sheets(
     sheet_marks = _read_call_marks(existing_calls, headers)
     _store_marks_in_sql(report, sheet_marks, store, emit)
     db_marks = _load_marks_from_sql(report, store)
+    call_channels = _call_channel_map(existing_calls, headers)
 
     summary_grid = _merge_blocks(
         existing_summary,
@@ -393,7 +402,15 @@ def write_daily_report_sheets(
         preserve_admin=True,
     )
     calls_grid = _apply_sql_marks(calls_grid, headers, db_marks)
+    calls_grid = _prepare_call_grid(calls_grid, headers, call_channels)
     _write_sheet(client, calls_name, existing_calls, calls_grid, log=emit)
+    _apply_call_controls(
+        client,
+        calls_name,
+        headers,
+        _call_data_row_numbers(calls_grid, headers),
+        log=emit,
+    )
 
 
 def _read_sheet(client: Any, sheet: str) -> list[list[str]]:
@@ -852,6 +869,253 @@ def _call_sheet_header_rows(report: DailyReport) -> list[list[str]]:
     rows.append([""])
     rows.append(list(call_sheet_header()))
     return rows
+
+
+# --- «Канал» и «Открыть»: выбор канала, формула и скрытые ссылки -----------
+
+# Каналы, которые Google Таблицы не открывают прямой ссылкой из ячейки:
+# `tel:` и `sms:` в `HYPERLINK` не работают, поэтому для них «Открыть»
+# показывает номер и подпись вместо ссылки. Сторонние редиректы не нужны.
+CALL_PLAIN_CHANNELS = ("Звонок", "SMS")
+
+
+def call_open_formula(row_number: int, headers: Sequence[str]) -> str:
+    """Формула «Открыть» для строки `row_number` листа (1-based).
+
+    Канал берётся из столбца «Канал», ссылка — из скрытого столбца того же
+    канала (`CALL_CHANNEL_LINK_COLUMNS`). Запись идёт через `USER_ENTERED`,
+    поэтому формула — в формате API: английские имена функций, запятая между
+    аргументами, `;` между строками массива-константы.
+    """
+    names = list(headers)
+
+    def ref(name: str) -> str:
+        return f"{column_letter(names.index(name) + 1)}{row_number}"
+
+    channel = ref(CALL_CHANNEL_COLUMN)
+    phone = ref("Телефон")
+    links = ";".join(ref(name) for name in CALL_CHANNEL_LINK_COLUMNS)
+    choices = ";".join(f'"{name}"' for name in CALL_CHANNEL_CHOICES)
+    plain = ",".join(f'{channel}="{name}"' for name in CALL_PLAIN_CHANNELS)
+    return (
+        f"=IFERROR(IF(OR({plain}),"
+        f'{phone}&" — скопируйте номер",'
+        f"HYPERLINK(INDEX({{{links}}},MATCH({channel},{{{choices}}},0)),"
+        f'"Открыть: "&{channel})),'
+        f'"{CALL_OPEN_PROMPT}")'
+    )
+
+
+def _fill_open_formulas(
+    rows: Sequence[Sequence[str]],
+    headers: Sequence[str],
+    row_numbers: Sequence[int],
+) -> list[list[str]]:
+    """Подставить формулу «Открыть» в строки данных по номерам их строк."""
+    header = list(headers)
+    if CALL_OPEN_COLUMN not in header:
+        return [list(row) for row in rows]
+    width = len(header)
+    open_index = header.index(CALL_OPEN_COLUMN)
+    result: list[list[str]] = []
+    for row, row_number in zip(rows, row_numbers):
+        cells = list(row)[:width] + [""] * max(0, width - len(row))
+        cells[open_index] = call_open_formula(row_number, header)
+        result.append(cells)
+    return result
+
+
+def _call_channel_map(
+    rows: Sequence[Sequence[Any]], headers: Sequence[str]
+) -> dict[str, str]:
+    """Значения столбца «Канал» из листа по `mark_key` (только непустые).
+
+    «Канал» — отметка администратора, но в SQLite она не хранится: при
+    перезаписи листа значение переносится по `mark_key`. Пустая ячейка
+    непустое значение не затирает. Строка заголовков ищется по `mark_key`.
+    """
+    header = list(headers)
+    if CALL_CHANNEL_COLUMN not in header or "mark_key" not in header:
+        return {}
+    position = _call_header_position(rows, header) if rows else None
+    if position is None:
+        return {}
+    header_row = [_cell(value).strip() for value in rows[position]]
+    if CALL_CHANNEL_COLUMN not in header_row or "mark_key" not in header_row:
+        return {}
+    channel_index = header_row.index(CALL_CHANNEL_COLUMN)
+    key_index = header_row.index("mark_key")
+    width = len(header_row)
+    result: dict[str, str] = {}
+    for row in rows[position + 1 :]:
+        cells = list(row)[:width] + [""] * max(0, width - len(row))
+        key = _cell(cells[key_index]).strip()
+        value = _cell(cells[channel_index]).strip()
+        if key and value:
+            result[key] = value
+    return result
+
+
+def _apply_call_channels(
+    rows: Sequence[Sequence[str]],
+    headers: Sequence[str],
+    channels: Mapping[str, str],
+) -> list[list[str]]:
+    """Вернуть «Канал» по `mark_key`; непустая ячейка не перезаписывается."""
+    header = list(headers)
+    if (
+        not channels
+        or CALL_CHANNEL_COLUMN not in header
+        or "mark_key" not in header
+    ):
+        return [list(row) for row in rows]
+    width = len(header)
+    channel_index = header.index(CALL_CHANNEL_COLUMN)
+    key_index = header.index("mark_key")
+    result: list[list[str]] = []
+    for row in rows:
+        cells = list(row)[:width] + [""] * max(0, width - len(row))
+        key = _cell(cells[key_index]).strip()
+        saved = channels.get(key)
+        if saved and not _cell(cells[channel_index]).strip():
+            cells[channel_index] = saved
+        result.append(cells)
+    return result
+
+
+def _call_data_row_numbers(
+    grid: Sequence[Sequence[Any]], headers: Sequence[str]
+) -> list[int]:
+    """Номера строк данных (1-based) под шапками столбцов в сетке листа.
+
+    Шапка столбцов опознаётся по полному совпадению с `call_sheet_header()`,
+    данные — непустые строки сразу под ней до пустой строки или следующей
+    шапки. Так читаются и суточная раскладка (шапка в строке 9), и блоки.
+    """
+    expected = list(headers)
+    width = len(expected)
+    numbers: list[int] = []
+    in_block = False
+    for index, row in enumerate(grid):
+        cells = [_cell(value) for value in list(row)[:width]]
+        cells += [""] * (width - len(cells))
+        if cells == expected:
+            in_block = True
+            continue
+        if not in_block:
+            continue
+        if _is_blank_row(row):
+            in_block = False
+            continue
+        numbers.append(index + 1)
+    return numbers
+
+
+def _prepare_call_grid(
+    grid: Sequence[Sequence[str]],
+    headers: Sequence[str],
+    channels: Mapping[str, str],
+) -> list[list[str]]:
+    """Формулы «Открыть» и перенос «Канала» по всей сетке листа."""
+    numbers = _call_data_row_numbers(grid, headers)
+    if not numbers:
+        return [list(row) for row in grid]
+    indexes = [number - 1 for number in numbers]
+    data_rows = _apply_call_channels(
+        [grid[index] for index in indexes], headers, channels
+    )
+    data_rows = _fill_open_formulas(data_rows, headers, numbers)
+    result = [list(row) for row in grid]
+    for index, row in zip(indexes, data_rows):
+        result[index] = row
+    return result
+
+
+def _call_controls_requests(
+    sheet_id: int,
+    headers: Sequence[str],
+    row_numbers: Sequence[int],
+) -> list[dict[str, Any]]:
+    """Запросы `batchUpdate`: скрыть столбцы-ссылки и список каналов.
+
+    Столбцы скрываются (`hiddenByUser`), а не удаляются: на них ссылается
+    формула «Открыть». `setDataValidation` заменяет правило в тех же ячейках,
+    поэтому повторный запуск не копит правила.
+    """
+    header = list(headers)
+    requests: list[dict[str, Any]] = []
+    for name in CALL_LINK_COLUMNS:
+        if name not in header:
+            continue
+        index = header.index(name)
+        requests.append(
+            {
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "dimension": "COLUMNS",
+                        "startIndex": index,
+                        "endIndex": index + 1,
+                    },
+                    "properties": {"hiddenByUser": True},
+                    "fields": "hiddenByUser",
+                }
+            }
+        )
+    if CALL_CHANNEL_COLUMN in header and row_numbers:
+        index = header.index(CALL_CHANNEL_COLUMN)
+        requests.append(
+            {
+                "setDataValidation": {
+                    "range": {
+                        "sheetId": sheet_id,
+                        "startRowIndex": min(row_numbers) - 1,
+                        "endRowIndex": max(row_numbers),
+                        "startColumnIndex": index,
+                        "endColumnIndex": index + 1,
+                    },
+                    "rule": {
+                        "condition": {
+                            "type": "ONE_OF_LIST",
+                            "values": [
+                                {"userEnteredValue": name}
+                                for name in CALL_CHANNEL_CHOICES
+                            ],
+                        },
+                        "showCustomUi": True,
+                        "strict": False,
+                    },
+                }
+            }
+        )
+    return requests
+
+
+def _apply_call_controls(
+    client: Any,
+    sheet: str,
+    headers: Sequence[str],
+    row_numbers: Sequence[int],
+    *,
+    log: Callable[[str], None] | None = None,
+) -> None:
+    """Применить оформление листа «Кого позвать» одним `batchUpdate`."""
+    batch = getattr(client, "batch_update", None)
+    if batch is None:
+        return
+    meta = _sheet_meta(client).get(sheet)
+    props = sheet_properties(meta) if meta else {}
+    sheet_id = props.get("sheetId")
+    if sheet_id is None:
+        sheet_id = _sheet_ids(client, (sheet,)).get(sheet)
+    if sheet_id is None:
+        if log is not None:
+            log(f"лист «{sheet}»: оформление пропущено — не найден sheetId листа")
+        return
+    requests = _call_controls_requests(int(sheet_id), headers, row_numbers)
+    if not requests:
+        return
+    batch(requests)
 
 
 # --- блоки листа: разбор, замена, сохранение полей администратора ---------
@@ -2026,6 +2290,9 @@ def rewrite_call_sheet(
     grid = [
         list(row) for row in _call_sheet_rows(report) if _has_values(row[1:])
     ]
+    # «Канал» — отметка администратора без SQLite: значение берётся из
+    # прежнего листа по `mark_key` и возвращается в новые строки.
+    call_channels = _call_channel_map(rows, headers)
     header_rows = _call_sheet_header_rows(report)
     width = max(
         [len(headers)]
@@ -2036,6 +2303,11 @@ def rewrite_call_sheet(
     used_width = max([width] + [len(row) for row in rows])
     used_rows = len(rows)
     padded = [row + [""] * (width - len(row)) for row in grid]
+    data_numbers = [
+        CALL_DATA_START_ROW + offset for offset in range(len(padded))
+    ]
+    data_rows = _apply_call_channels(padded, headers, call_channels)
+    data_rows = _fill_open_formulas(data_rows, headers, data_numbers)
     header_payload = [row + [""] * (width - len(row)) for row in header_rows]
     header_text = (
         f"шапка {len(headers)} столбцов: «{headers[0]}» … «{headers[-1]}»"
@@ -2053,7 +2325,7 @@ def rewrite_call_sheet(
             else None
         )
         rows_to_clear = used_rows if reset_layout else 0
-        payload = [*header_payload, *padded]
+        payload = [*header_payload, *data_rows]
         detail = (
             f"лист «{sheet}»: "
             + ("сброс формата и раскладки" if reset_layout else "пуст")
@@ -2068,7 +2340,7 @@ def rewrite_call_sheet(
             else None
         )
         rows_to_clear = max(used_rows - (CALL_DATA_START_ROW - 1), 0)
-        payload = padded
+        payload = data_rows
         detail = (
             f"лист «{sheet}»: очищено {rows_to_clear} строк "
             f"({clear_range or 'нечего'}), шапка обновлена (строки "
@@ -2104,6 +2376,8 @@ def rewrite_call_sheet(
                 f"{_api_answer(answer)}"
             )
         emit(detail)
+    if not dry_run:
+        _apply_call_controls(client, sheet, headers, data_numbers, log=emit)
     return SheetRewritePlan(
         company_id=report.header.company_id,
         sheet=sheet,

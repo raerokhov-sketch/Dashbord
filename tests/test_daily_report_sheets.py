@@ -15,7 +15,11 @@ from dashboard import contact_log
 from dashboard.admin_registry import Administrator
 from dashboard.contact_log import ContactLogStore, default_contact_log_path
 from dashboard.daily_report import (
+    CALL_CHANNEL_CHOICES,
+    CALL_CHANNEL_COLUMN,
+    CALL_CHANNEL_LINK_COLUMNS,
     CALL_LINK_COLUMNS,
+    CALL_OPEN_COLUMN,
     CallRow,
     DailyReport,
     GanttRow,
@@ -29,11 +33,13 @@ from dashboard.daily_report import (
 from dashboard.daily_report_sheets import (
     CALL_DATA_START_ROW,
     CALL_HEADER_ROW,
+    CALL_PLAIN_CHANNELS,
     CALL_TITLE,
     SUMMARY_CHART_TITLE,
     SUMMARY_TITLE,
     DailyReportSheetsError,
     SheetMarksSync,
+    call_open_formula,
     load_sheet_settings,
     read_call_sheet_marks,
     reset_sheet_format,
@@ -393,13 +399,18 @@ class SheetCompositionTests(TemporaryStoreTestCase):
             "" if values.get(name) is None else str(values.get(name))
             for name in headers
         ]
+        expected[headers.index(CALL_OPEN_COLUMN)] = call_open_formula(
+            header_index + 2, headers
+        )
         self.assertEqual(list(grid[header_index + 1])[: len(headers)], expected)
         self.assertEqual(
-            headers[:17],
+            headers[:19],
             [
                 "№",
                 "Клиент",
                 "Телефон",
+                CALL_CHANNEL_COLUMN,
+                CALL_OPEN_COLUMN,
                 "Позвонить",
                 "WhatsApp",
                 "SMS",
@@ -416,9 +427,9 @@ class SheetCompositionTests(TemporaryStoreTestCase):
                 "Комментарий",
             ],
         )
-        self.assertEqual(headers[17], "release_id")
+        self.assertEqual(headers[19], "release_id")
         self.assertEqual(headers[-1], "schema_version")
-        self.assertEqual(len(headers), 30)
+        self.assertEqual(len(headers), 32)
     def test_excel_and_google_use_the_same_call_columns(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = FakeSheetsClient()
@@ -1355,7 +1366,11 @@ class DailyCycleTests(TemporaryStoreTestCase):
         self.assertEqual(
             row[headers.index("Сообщение клиенту")], report.calls[0].message
         )
-        self.assertEqual(row, [str(values.get(name) or "") for name in headers])
+        expected = [str(values.get(name) or "") for name in headers]
+        expected[headers.index(CALL_OPEN_COLUMN)] = call_open_formula(
+            CALL_DATA_START_ROW, headers
+        )
+        self.assertEqual(row, expected)
 
     def test_clear_and_header_ranges_cover_every_header_column(self) -> None:
         report = _minimal_report(calls=(_call(),))
@@ -1367,7 +1382,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
             report, client=client, contact_store=self.contact_store
         )
 
-        self.assertEqual(len(headers), 30)
+        self.assertEqual(len(headers), 32)
         self.assertEqual(plan.header_range, f"A1:{last_column}{CALL_HEADER_ROW}")
         self.assertEqual(
             plan.data_range,
@@ -1484,6 +1499,9 @@ class DailyCycleTests(TemporaryStoreTestCase):
         headers = list(call_sheet_header())
         values = call_row_values(report, report.calls[0])
         expected = [str(values.get(name) or "") for name in headers]
+        expected[headers.index(CALL_OPEN_COLUMN)] = call_open_formula(
+            CALL_DATA_START_ROW, headers
+        )
         grid = client.sheets[CALL_SHEET]
         self.assertEqual(grid[CALL_HEADER_ROW - 1], headers)
         self.assertEqual(len(grid[CALL_DATA_START_ROW - 1]), len(headers))
@@ -1692,6 +1710,286 @@ class DailyCycleTests(TemporaryStoreTestCase):
         self.assertEqual(client.sheets[CALL_SHEET], before)
         self.assertEqual(client.cleared, [])
         self.assertEqual(client.writes, [])
+
+
+class CallChannelTests(TemporaryStoreTestCase):
+    """Канал и «Открыть»: ссылки скрыты, «Канал» переносится по mark_key."""
+
+    def test_open_formula_points_to_its_own_row_cells(self) -> None:
+        report = _minimal_report(
+            calls=(
+                _call(row_no=1, mark_key="mk-1"),
+                _call(row_no=2, mark_key="mk-2", client_key="79002223344"),
+            )
+        )
+        client = _flat_client(report)
+        headers = list(call_sheet_header())
+
+        rewrite_call_sheet(
+            report, client=client, contact_store=self.contact_store
+        )
+
+        grid = client.sheets[CALL_SHEET]
+        open_index = headers.index(CALL_OPEN_COLUMN)
+        channel = column_letter(headers.index(CALL_CHANNEL_COLUMN) + 1)
+        phone = column_letter(headers.index("Телефон") + 1)
+        letters = [
+            column_letter(headers.index(name) + 1)
+            for name in CALL_CHANNEL_LINK_COLUMNS
+        ]
+        first = grid[CALL_DATA_START_ROW - 1][open_index]
+        second = grid[CALL_DATA_START_ROW][open_index]
+        for formula, number in (
+            (first, CALL_DATA_START_ROW),
+            (second, CALL_DATA_START_ROW + 1),
+        ):
+            self.assertTrue(formula.startswith("=IFERROR("), formula)
+            self.assertIn(f"{channel}{number}", formula)
+            self.assertIn(f"{phone}{number}", formula)
+            self.assertIn(
+                "INDEX({"
+                + ";".join(f"{letter}{number}" for letter in letters)
+                + "}",
+                formula,
+            )
+            self.assertIn(f'"Открыть: "&{channel}{number}', formula)
+            self.assertIn('{"WhatsApp";"Telegram";"Звонок";"SMS"}', formula)
+        self.assertNotEqual(first, second)
+
+    def test_open_formula_has_no_tel_or_sms_links(self) -> None:
+        headers = list(call_sheet_header())
+        channel = (
+            f"{column_letter(headers.index(CALL_CHANNEL_COLUMN) + 1)}"
+            f"{CALL_DATA_START_ROW}"
+        )
+
+        formula = call_open_formula(CALL_DATA_START_ROW, headers)
+
+        self.assertNotIn("tel:", formula.lower())
+        self.assertNotIn("sms:", formula.lower())
+        self.assertIn("скопируйте номер", formula)
+        plain = ",".join(f'{channel}="{name}"' for name in CALL_PLAIN_CHANNELS)
+        self.assertIn(f"IF(OR({plain}),", formula)
+
+    def test_hidden_links_and_channel_dropdown_go_to_batch_update(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        headers = list(call_sheet_header())
+
+        rewrite_call_sheet(
+            report, client=client, contact_store=self.contact_store
+        )
+
+        hidden = [
+            item["updateDimensionProperties"]
+            for item in client.requests
+            if "updateDimensionProperties" in item
+        ]
+        self.assertEqual(
+            {item["range"]["startIndex"] for item in hidden},
+            {headers.index(name) for name in CALL_LINK_COLUMNS},
+        )
+        for item in hidden:
+            self.assertEqual(item["range"]["dimension"], "COLUMNS")
+            self.assertTrue(item["properties"]["hiddenByUser"])
+            self.assertEqual(item["fields"], "hiddenByUser")
+
+        rules = [
+            item["setDataValidation"]
+            for item in client.requests
+            if "setDataValidation" in item
+        ]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        self.assertEqual(
+            rule["range"]["startColumnIndex"],
+            headers.index(CALL_CHANNEL_COLUMN),
+        )
+        self.assertEqual(rule["range"]["startRowIndex"], CALL_DATA_START_ROW - 1)
+        self.assertEqual(rule["range"]["endRowIndex"], CALL_DATA_START_ROW)
+        self.assertEqual(rule["rule"]["condition"]["type"], "ONE_OF_LIST")
+        self.assertEqual(
+            [
+                value["userEnteredValue"]
+                for value in rule["rule"]["condition"]["values"]
+            ],
+            list(CALL_CHANNEL_CHOICES),
+        )
+        self.assertTrue(rule["rule"]["showCustomUi"])
+
+    def test_repeat_run_does_not_duplicate_rules_or_formulas(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        headers = list(call_sheet_header())
+
+        rewrite_call_sheet(
+            report, client=client, contact_store=self.contact_store
+        )
+        rewrite_call_sheet(
+            report, client=client, contact_store=self.contact_store
+        )
+
+        rules = [
+            item["setDataValidation"]
+            for item in client.requests
+            if "setDataValidation" in item
+        ]
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(rules[0], rules[1])
+        formula = client.sheets[CALL_SHEET][CALL_DATA_START_ROW - 1][
+            headers.index(CALL_OPEN_COLUMN)
+        ]
+        self.assertEqual(formula.count("=IFERROR("), 1)
+        self.assertEqual(formula, call_open_formula(CALL_DATA_START_ROW, headers))
+
+
+
+    def test_channel_is_kept_on_repeat_run_by_mark_key(self) -> None:
+        report = _minimal_report(
+            calls=(
+                _call(row_no=1, mark_key="mk-1"),
+                _call(row_no=2, mark_key="mk-2", client_key="79002223344"),
+            )
+        )
+        client = _flat_client(report)
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "WhatsApp")
+        _set_cell(client, 1, "Как связались", "WhatsApp")
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+        self.assertEqual(synced.marks_read, 1)
+
+        rewrite_call_sheet(
+            report,
+            client=client,
+            contact_store=self.contact_store,
+            synced=synced,
+        )
+
+        headers = list(call_sheet_header())
+        grid = client.sheets[CALL_SHEET]
+        channel_index = headers.index(CALL_CHANNEL_COLUMN)
+        self.assertEqual(grid[CALL_DATA_START_ROW - 1][channel_index], "WhatsApp")
+        # Новая строка без совпадения по mark_key остаётся с пустым каналом.
+        self.assertEqual(grid[CALL_DATA_START_ROW][channel_index], "")
+
+    def test_reset_sheet_keeps_channel_for_matching_mark_key(self) -> None:
+        report = _minimal_report(
+            calls=(
+                _call(row_no=1, mark_key="mk-1"),
+                _call(row_no=2, mark_key="mk-2", client_key="79002223344"),
+            )
+        )
+        client = _block_client(report)
+        headers = list(call_sheet_header())
+        block = client.sheets[CALL_SHEET]
+        header_index = _find_row_index(block, headers)
+        block[header_index + 1][headers.index(CALL_CHANNEL_COLUMN)] = "Telegram"
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        rewrite_call_sheet(
+            report,
+            client=client,
+            contact_store=self.contact_store,
+            synced=synced,
+            reset_sheet=True,
+        )
+
+        grid = client.sheets[CALL_SHEET]
+        channel_index = headers.index(CALL_CHANNEL_COLUMN)
+        key_index = headers.index("mark_key")
+        keys = [row[key_index] for row in grid[CALL_DATA_START_ROW - 1 :]]
+        self.assertEqual(keys, ["mk-1", "mk-2"])
+        self.assertEqual(grid[CALL_DATA_START_ROW - 1][channel_index], "Telegram")
+        self.assertEqual(grid[CALL_DATA_START_ROW][channel_index], "")
+
+    def test_failed_marks_sync_keeps_sheet_and_channel(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "SMS")
+        before = [list(row) for row in client.sheets[CALL_SHEET]]
+        synced = SheetMarksSync(
+            company_id=COMPANY,
+            sheet=CALL_SHEET,
+            rows_read=len(before),
+            marks_read=1,
+            marks_stored=1,
+        )
+
+        with self.assertRaises(DailyReportSheetsError):
+            rewrite_call_sheet(
+                report,
+                client=client,
+                contact_store=self.contact_store,
+                synced=synced,
+            )
+
+        self.assertEqual(client.sheets[CALL_SHEET], before)
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+        self.assertEqual(client.batches, [])
+
+    def test_dry_run_does_not_send_controls_or_touch_channel(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "Telegram")
+        before = [list(row) for row in client.sheets[CALL_SHEET]]
+
+        plan = rewrite_call_sheet(
+            report,
+            client=client,
+            contact_store=self.contact_store,
+            dry_run=True,
+        )
+
+        self.assertTrue(plan.dry_run)
+        self.assertEqual(client.sheets[CALL_SHEET], before)
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+        self.assertEqual(client.batches, [])
+
+    def test_block_layout_gets_formula_and_channel_too(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _block_client(report)
+        headers = list(call_sheet_header())
+        block = client.sheets[CALL_SHEET]
+        header_index = _find_row_index(block, headers)
+        block[header_index + 1][headers.index(CALL_CHANNEL_COLUMN)] = "WhatsApp"
+
+        write_daily_report_sheets(
+            report, client=client, contact_store=self.contact_store
+        )
+
+        grid = client.sheets[CALL_SHEET]
+        header_indexes = [
+            index
+            for index, row in enumerate(grid)
+            if list(row)[: len(headers)] == headers
+        ]
+        self.assertEqual(len(header_indexes), 1)
+        data_index = header_indexes[0] + 1
+        row = grid[data_index]
+        self.assertEqual(row[headers.index(CALL_CHANNEL_COLUMN)], "WhatsApp")
+        self.assertEqual(
+            row[headers.index(CALL_OPEN_COLUMN)],
+            call_open_formula(data_index + 1, headers),
+        )
+        rules = [
+            item["setDataValidation"]
+            for item in client.requests
+            if "setDataValidation" in item
+        ]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["range"]["startRowIndex"], data_index)
+
 
 
 if __name__ == "__main__":

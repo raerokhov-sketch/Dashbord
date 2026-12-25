@@ -50,6 +50,8 @@ from dashboard.admin_registry import (
 from dashboard.daily_report import (
     ACTIVE_NOTE,
     CALL_ADMIN_COLUMNS,
+    CALL_CHANNEL_CHOICES,
+    CALL_CHANNEL_COLUMN,
     CALL_LINK_COLUMNS,
     CALL_NOTE,
     CALL_TECHNICAL_COLUMNS,
@@ -139,12 +141,15 @@ SUMMARY_COLUMN_WIDTHS: dict[str, float] = {
 SUMMARY_HELPER_COLUMN = SUMMARY_ADMIN_ID_VALUE_COLUMN + 1
 
 
-# Столбцы, которые администратор может править: контактные поля, телефон и
-# готовое сообщение. Остальные, включая служебные, остаются заблокированными.
+# Столбцы, которые администратор может править: контактные поля, «Канал»,
+# телефон и готовое сообщение. Остальные, включая служебные, остаются
+# заблокированными. Столбцы-ссылки — служебные значения для формулы «Открыть»
+# в Google Таблицах; в XLSX они скрыты, как технические.
 EDITABLE_CALL_COLUMNS = frozenset(
-    (*CALL_ADMIN_COLUMNS, "Телефон", "Сообщение клиенту")
+    (*CALL_ADMIN_COLUMNS, CALL_CHANNEL_COLUMN, "Телефон", "Сообщение клиенту")
 )
 TECHNICAL_HEADERS = tuple(CALL_TECHNICAL_COLUMNS)
+HIDDEN_CALL_COLUMNS = frozenset((*TECHNICAL_HEADERS, *CALL_LINK_COLUMNS))
 
 
 class DailyReportXlsxError(Exception):
@@ -723,7 +728,7 @@ def _write_call_sheet(ws: Worksheet, report: DailyReport) -> None:
         else:
             cell.fill = FILL_HEADER
         ws.column_dimensions[get_column_letter(column)].width = _column_width(name)
-        if name in TECHNICAL_HEADERS:
+        if name in HIDDEN_CALL_COLUMNS:
             ws.column_dimensions[get_column_letter(column)].hidden = True
 
     data_row = table_header_row + 1
@@ -760,6 +765,8 @@ def _column_width(name: str) -> int:
         "№": 5,
         "Клиент": 22,
         "Телефон": 16,
+        "Канал": 14,
+        "Открыть": 16,
         "Позвонить": 22,
         "WhatsApp": 30,
         "SMS": 30,
@@ -804,6 +811,26 @@ def _add_admin_lists(
         f"{get_column_letter(channel_column)}{header_row + 1}:"
         f"{get_column_letter(channel_column)}{last_row}"
     )
+
+    # «Канал» — выбор одного канала из короткого списка (пустое значение —
+    # канал не выбран). В Google Таблицах такой же список ставится через API.
+    open_column = column_of.get(CALL_CHANNEL_COLUMN)
+    if open_column is not None:
+        open_channel = DataValidation(
+            type="list",
+            formula1='"' + ",".join(CALL_CHANNEL_CHOICES) + '"',
+            allow_blank=True,
+            showDropDown=False,
+        )
+        open_channel.prompt = (
+            "Канал для столбца «Открыть»; пустое значение — канал не выбран."
+        )
+        open_channel.promptTitle = CALL_CHANNEL_COLUMN
+        ws.add_data_validation(open_channel)
+        open_channel.add(
+            f"{get_column_letter(open_column)}{header_row + 1}:"
+            f"{get_column_letter(open_column)}{last_row}"
+        )
 
     actions = DataValidation(
         type="list",
