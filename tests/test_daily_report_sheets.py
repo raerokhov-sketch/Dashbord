@@ -16,6 +16,7 @@ from dashboard.contact_log import ContactLogStore, default_contact_log_path
 from dashboard.daily_report import (
     CallRow,
     DailyReport,
+    GanttRow,
     ReportHeader,
     RevenueBlock,
     RevenueDay,
@@ -23,12 +24,16 @@ from dashboard.daily_report import (
     call_sheet_header,
 )
 from dashboard.daily_report_sheets import (
+    CALL_DATA_START_ROW,
+    CALL_HEADER_ROW,
     CALL_TITLE,
+    SUMMARY_CHART_TITLE,
     SUMMARY_TITLE,
     DailyReportSheetsError,
     SheetMarksSync,
     load_sheet_settings,
     read_call_sheet_marks,
+    reset_sheet_format,
     rewrite_call_sheet,
     rewrite_summary_sheet,
     write_daily_report_sheets,
@@ -43,21 +48,40 @@ ADMIN = Administrator(id="adm-01", name="Иванова Мария")
 
 
 class FakeSheetsClient:
-    """Поддельный клиент Google Sheets: хранит значения листов в памяти."""
+    """Поддельный клиент Google Sheets: значения и разметка листов в памяти."""
 
-    def __init__(self, sheets: dict[str, list[list[str]]] | None = None) -> None:
+    def __init__(
+        self,
+        sheets: dict[str, list[list[str]]] | None = None,
+        *,
+        rows: int = 200,
+        columns: int = 26,
+    ) -> None:
         self.sheets: dict[str, list[list[str]]] = {
-            name: [list(row) for row in rows]
-            for name, rows in (sheets or {}).items()
+            name: [list(row) for row in values]
+            for name, values in (sheets or {}).items()
         }
         self.created: list[str] = []
         self.writes: list[tuple[str, str, list[list[str]]]] = []
         self.cleared: list[tuple[str, str]] = []
         self.events: list[tuple[str, str, str]] = []
+        self.batches: list[list[dict[str, Any]]] = []
+        self.requests: list[dict[str, Any]] = []
+        self.grid: dict[str, dict[str, int]] = {
+            name: {"rowCount": rows, "columnCount": columns}
+            for name in self.sheets
+        }
+        self.merges: dict[str, list[dict[str, int]]] = {}
+        self.charts: dict[str, list[dict[str, Any]]] = {}
+        self.conditional_formats: dict[str, int] = {}
+        self._next_chart_id = 100
 
-    def ensure_sheet(self, sheet: str, *, rows: int = 1000, columns: int = 26) -> int:
+    def ensure_sheet(
+        self, sheet: str, *, rows: int = 1000, columns: int = 26
+    ) -> int:
         if sheet not in self.sheets:
             self.sheets[sheet] = []
+            self.grid[sheet] = {"rowCount": rows, "columnCount": columns}
             self.created.append(sheet)
         return list(self.sheets).index(sheet)
 
@@ -65,16 +89,84 @@ class FakeSheetsClient:
         del range_a1
         return [list(row) for row in self.sheets.get(sheet, [])]
 
+    def spreadsheet_sheets(self) -> list[dict[str, Any]]:
+        """Листы с разметкой — как отдаёт `spreadsheets.get`."""
+        entries: list[dict[str, Any]] = []
+        for sheet_id, name in enumerate(self.sheets):
+            item: dict[str, Any] = {
+                "properties": {
+                    "sheetId": sheet_id,
+                    "title": name,
+                    "gridProperties": dict(
+                        self.grid.get(name, {"rowCount": 200, "columnCount": 26})
+                    ),
+                }
+            }
+            if self.merges.get(name):
+                item["merges"] = [dict(merge) for merge in self.merges[name]]
+            if self.charts.get(name):
+                item["charts"] = [dict(chart) for chart in self.charts[name]]
+            if self.conditional_formats.get(name):
+                item["conditionalFormats"] = [
+                    {"ranges": []}
+                    for _ in range(self.conditional_formats[name])
+                ]
+            entries.append(item)
+        return entries
+
+    def _sheet_name(self, sheet_id: int) -> str | None:
+        names = list(self.sheets)
+        return names[sheet_id] if 0 <= sheet_id < len(names) else None
+
+    def batch_update(self, requests: list[dict[str, Any]]) -> dict[str, Any]:
+        batch = [dict(item) for item in requests]
+        self.batches.append(batch)
+        for request in batch:
+            self.requests.append(request)
+            if "deleteEmbeddedObject" in request:
+                object_id = int(request["deleteEmbeddedObject"]["objectId"])
+                for name, charts in self.charts.items():
+                    self.charts[name] = [
+                        chart
+                        for chart in charts
+                        if int(chart["chartId"]) != object_id
+                    ]
+            elif "addChart" in request:
+                chart = request["addChart"]["chart"]
+                anchor = chart["position"]["overlayPosition"]["anchorCell"]
+                name = self._sheet_name(int(anchor["sheetId"]))
+                if name is not None:
+                    self._next_chart_id += 1
+                    self.charts.setdefault(name, []).append(
+                        {"chartId": self._next_chart_id, "spec": chart["spec"]}
+                    )
+            elif "unmergeCells" in request:
+                name = self._sheet_name(
+                    int(request["unmergeCells"]["range"]["sheetId"])
+                )
+                if name is not None:
+                    self.merges[name] = []
+            elif "deleteConditionalFormatRule" in request:
+                name = self._sheet_name(
+                    int(request["deleteConditionalFormatRule"]["sheetId"])
+                )
+                if name is not None:
+                    left = self.conditional_formats.get(name, 0)
+                    self.conditional_formats[name] = max(left - 1, 0)
+        return {"replies": []}
+
+    @staticmethod
+    def _start_row(range_a1: str) -> int:
+        digits = "".join(char for char in str(range_a1 or "") if char.isdigit())
+        return max(int(digits or "1"), 1)
+
     def clear_values(self, sheet: str, range_a1: str) -> dict[str, str]:
         self.cleared.append((sheet, range_a1))
         self.events.append(("clear", sheet, range_a1))
-        target = str(range_a1 or "").strip().upper()
-        if target.startswith("A2"):
-            # Очистка с A2 не трогает строку 1 (шапку) — как в Google Таблицах.
-            existing = [list(row) for row in self.sheets.get(sheet, [])]
-            self.sheets[sheet] = existing[:1]
-        else:
-            self.sheets[sheet] = []
+        start = self._start_row(range_a1) - 1
+        existing = [list(row) for row in self.sheets.get(sheet, [])]
+        # Очистка с N-й строки не трогает строки выше — как в Google Таблицах.
+        self.sheets[sheet] = existing[:start]
         return {
             "spreadsheetId": "fake",
             "clearedRange": f"'{sheet}'!{range_a1}",
@@ -92,14 +184,12 @@ class FakeSheetsClient:
         grid = [list(row) for row in values]
         self.writes.append((sheet, range_a1, grid))
         self.events.append(("write", sheet, range_a1))
-        target = str(range_a1 or "").strip().upper()
-        if target.startswith("A2"):
-            # Запись с A2: строка 1 (шапка) остаётся как была.
-            existing = [list(row) for row in self.sheets.get(sheet, [])]
-            head = existing[:1]
-            self.sheets[sheet] = head + grid
-        else:
-            self.sheets[sheet] = grid
+        start = self._start_row(range_a1) - 1
+        existing = [list(row) for row in self.sheets.get(sheet, [])]
+        head = existing[:start]
+        while len(head) < start:
+            head.append([])
+        self.sheets[sheet] = head + grid
         return {
             "spreadsheetId": "fake",
             "updatedRange": f"'{sheet}'!{range_a1}",
@@ -114,6 +204,7 @@ def _minimal_report(
     release_id: str = RELEASE,
     work_date: date = DAY,
     calls: tuple[CallRow, ...] = (),
+    gantt: tuple[GanttRow, ...] = (),
 ) -> DailyReport:
     header = ReportHeader(
         company_id=COMPANY,
@@ -155,10 +246,23 @@ def _minimal_report(
     return DailyReport(
         header=header,
         revenue=revenue,
-        gantt=(),
+        gantt=tuple(gantt),
         problems=(),
         windows=(),
         calls=tuple(calls),
+    )
+
+
+def _gantt_row(name: str = "Мастер Анна", percent: int | None = 67) -> GanttRow:
+    """Строка диаграммы загрузки: мастер со сменой и процентом загрузки."""
+    return GanttRow(
+        day=DAY,
+        staff_id="11",
+        staff_name=name,
+        cells=(),
+        load_percent=percent,
+        reliable=True,
+        shift_known=True,
     )
 
 
@@ -624,7 +728,28 @@ class WorkingDatabaseIsolationTests(unittest.TestCase):
 
 
 def _flat_client(report: DailyReport) -> FakeSheetsClient:
-    """Лист «Кого позвать» в формате суточного цикла: шапка в строке 1."""
+    """Лист «Кого позвать» в текущей раскладке: шапка 1–9, клиенты с 10-й."""
+    headers = list(call_sheet_header())
+    rows: list[list[str]] = [[CALL_TITLE]]
+    for label in (
+        "Дата работы",
+        "Филиал",
+        "Администратор",
+        "release_id",
+        "Горизонт",
+        "Сводка",
+    ):
+        rows.append([label, "значение"])
+    rows.append([""])
+    rows.append(headers)
+    for item in report.calls:
+        values = call_row_values(report, item)
+        rows.append([str(values.get(name) or "") for name in headers])
+    return FakeSheetsClient({CALL_SHEET: rows})
+
+
+def _legacy_flat_client(report: DailyReport) -> FakeSheetsClient:
+    """Старая раскладка: шапка столбцов в строке 1, клиенты с A2."""
     headers = list(call_sheet_header())
     rows: list[list[str]] = [headers]
     for item in report.calls:
@@ -634,10 +759,12 @@ def _flat_client(report: DailyReport) -> FakeSheetsClient:
 
 
 def _set_cell(
-    client: FakeSheetsClient, row_index: int, name: str, value: str
+    client: FakeSheetsClient, row_no: int, name: str, value: str
 ) -> None:
+    """Значение столбца `name` в строке данных `row_no` (1 — первая под шапкой)."""
     headers = list(call_sheet_header())
-    client.sheets[CALL_SHEET][row_index][headers.index(name)] = value
+    index = CALL_DATA_START_ROW - 1 + (row_no - 1)
+    client.sheets[CALL_SHEET][index][headers.index(name)] = value
 
 
 def _block_client(report: DailyReport) -> FakeSheetsClient:
@@ -726,6 +853,106 @@ class SummarySheetCycleTests(TemporaryStoreTestCase):
         self.assertEqual(_label_value(grid, "Администратор"), ADMIN.name)
         self.assertEqual(_label_value(grid, "release_id"), RELEASE)
 
+    def test_rewrite_summary_resets_format_over_whole_grid(self) -> None:
+        report = _minimal_report()
+        client = FakeSheetsClient({SUMMARY_SHEET: [["старая строка"]]}, rows=200)
+        client.merges[SUMMARY_SHEET] = [
+            {
+                "startRowIndex": 1,
+                "endRowIndex": 2,
+                "startColumnIndex": 0,
+                "endColumnIndex": 26,
+            }
+        ]
+        client.conditional_formats[SUMMARY_SHEET] = 2
+
+        rewrite_summary_sheet(report, client=client)
+
+        repeat = [item for item in client.requests if "repeatCell" in item]
+        self.assertEqual(len(repeat), 1)
+        self.assertEqual(
+            repeat[0]["repeatCell"]["fields"], "userEnteredFormat"
+        )
+        self.assertEqual(repeat[0]["repeatCell"]["range"]["endRowIndex"], 200)
+        self.assertEqual(
+            repeat[0]["repeatCell"]["range"]["endColumnIndex"], 26
+        )
+        unmerge = [item for item in client.requests if "unmergeCells" in item]
+        self.assertEqual(unmerge[0]["unmergeCells"]["range"]["endRowIndex"], 200)
+        rules = [
+            item
+            for item in client.requests
+            if "deleteConditionalFormatRule" in item
+        ]
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(client.merges[SUMMARY_SHEET], [])
+        self.assertEqual(client.conditional_formats[SUMMARY_SHEET], 0)
+
+    def test_summary_chart_replaces_previous_charts(self) -> None:
+        report = _minimal_report(
+            gantt=(
+                _gantt_row("Александра", 67),
+                _gantt_row("Елена", 40),
+            )
+        )
+        client = FakeSheetsClient({SUMMARY_SHEET: [["старая строка"]]})
+        client.charts[SUMMARY_SHEET] = [{"chartId": 11}, {"chartId": 12}]
+
+        rewrite_summary_sheet(report, client=client)
+
+        deleted = sorted(
+            item["deleteEmbeddedObject"]["objectId"]
+            for item in client.requests
+            if "deleteEmbeddedObject" in item
+        )
+        self.assertEqual(deleted, [11, 12])
+        added = [item["addChart"] for item in client.requests if "addChart" in item]
+        self.assertEqual(len(added), 1)
+        spec = added[0]["chart"]["spec"]
+        self.assertEqual(spec["title"], SUMMARY_CHART_TITLE)
+        series = spec["basicChart"]["series"][0]["series"]["sourceRange"]
+        self.assertEqual(len(series["sources"]), 1)
+        self.assertEqual(series["sources"][0]["startColumnIndex"], 1)
+        self.assertEqual(series["sources"][0]["endColumnIndex"], 2)
+        self.assertEqual(
+            series["sources"][0]["endRowIndex"]
+            - series["sources"][0]["startRowIndex"],
+            3,
+        )
+        self.assertEqual(len(client.charts[SUMMARY_SHEET]), 1)
+
+    def test_summary_chart_stays_single_after_second_run(self) -> None:
+        report = _minimal_report(gantt=(_gantt_row(),))
+        client = FakeSheetsClient({SUMMARY_SHEET: []})
+
+        rewrite_summary_sheet(report, client=client)
+        rewrite_summary_sheet(report, client=client)
+
+        self.assertEqual(len(client.charts[SUMMARY_SHEET]), 1)
+        added = [item for item in client.requests if "addChart" in item]
+        deleted = [
+            item for item in client.requests if "deleteEmbeddedObject" in item
+        ]
+        self.assertEqual(len(added), 2)
+        self.assertEqual(len(deleted), 1)
+
+    def test_chart_failure_stops_with_sheet_error(self) -> None:
+        class _NoChartClient(FakeSheetsClient):
+            def batch_update(self, requests):  # type: ignore[override]
+                for request in requests:
+                    if "addChart" in request:
+                        raise RuntimeError("Google не принял диаграмму")
+                return super().batch_update(requests)
+
+        report = _minimal_report(gantt=(_gantt_row(),))
+        client = _NoChartClient({SUMMARY_SHEET: []})
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            rewrite_summary_sheet(report, client=client)
+
+        self.assertIn("диаграмма", str(caught.exception))
+        self.assertIn(SUMMARY_CHART_TITLE, str(caught.exception))
+
     def test_rewrite_summary_dry_run_does_not_write(self) -> None:
         report = _minimal_report()
         client = FakeSheetsClient({SUMMARY_SHEET: [["старая строка"]]})
@@ -738,6 +965,7 @@ class SummarySheetCycleTests(TemporaryStoreTestCase):
 
         self.assertEqual(client.cleared, [])
         self.assertEqual(client.writes, [])
+        self.assertEqual(client.batches, [])
         self.assertEqual(client.sheets[SUMMARY_SHEET], before)
         self.assertTrue(plan.dry_run)
         self.assertGreater(plan.rows_to_write, 0)
@@ -842,7 +1070,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
         self.assertEqual(stored["contact_status"], "telegram")
         self.assertEqual(stored["next_action"], "перезвонить")
 
-    def test_rewrite_clears_only_from_a2_and_keeps_header(self) -> None:
+    def test_rewrite_clears_only_from_a10_and_keeps_header(self) -> None:
         first = _minimal_report(calls=(_call(),))
         client = _flat_client(first)
         _set_cell(client, 1, "Комментарий", "пометка")
@@ -867,17 +1095,57 @@ class DailyCycleTests(TemporaryStoreTestCase):
             synced=synced,
         )
 
-        expected_clear = f"A2:{column_letter(len(headers))}2"
+        expected_clear = f"A{CALL_DATA_START_ROW}:{column_letter(len(headers))}{CALL_DATA_START_ROW}"
         self.assertEqual(client.cleared, [(CALL_SHEET, expected_clear)])
-        self.assertEqual(client.writes[0][1], "A2")
+        self.assertEqual(
+            [item[:2] for item in client.writes],
+            [(CALL_SHEET, "A1"), (CALL_SHEET, f"A{CALL_DATA_START_ROW}")],
+        )
         grid = client.sheets[CALL_SHEET]
-        self.assertEqual(grid[0], headers)
-        self.assertEqual(len(grid), 3)
+        self.assertEqual(grid[CALL_HEADER_ROW - 1], headers)
+        self.assertEqual(len(grid), CALL_DATA_START_ROW - 1 + 2)
         self.assertEqual(plan.rows_to_clear, 1)
         self.assertEqual(plan.rows_to_write, 2)
         self.assertFalse(plan.dry_run)
         self.assertEqual(plan.marks_read, 1)
         self.assertEqual(plan.marks_stored, 1)
+
+    def test_call_sheet_header_rows_and_clients_from_row_ten(self) -> None:
+        report = _minimal_report(
+            calls=(
+                _call(row_no=1, mark_key="mk-1"),
+                _call(row_no=2, mark_key="mk-2", client_key="79002223344"),
+            )
+        )
+        client = FakeSheetsClient()
+
+        plan = rewrite_call_sheet(
+            report,
+            client=client,
+            contact_store=self.contact_store,
+            synced=SheetMarksSync(
+                company_id=COMPANY,
+                sheet=CALL_SHEET,
+                rows_read=0,
+                marks_read=0,
+                marks_stored=0,
+            ),
+        )
+
+        grid = client.sheets[CALL_SHEET]
+        self.assertEqual(grid[0][0], CALL_TITLE)
+        labels = [row[0] for row in grid[1 : CALL_HEADER_ROW - 2]]
+        self.assertEqual(
+            labels,
+            ["Дата работы", "Филиал", "Администратор", "release_id", "Горизонт", "Сводка"],
+        )
+        self.assertFalse(any(str(cell).strip() for cell in grid[CALL_HEADER_ROW - 2]))
+        self.assertEqual(grid[CALL_HEADER_ROW - 1], list(call_sheet_header()))
+        self.assertEqual(len(grid), CALL_DATA_START_ROW - 1 + 2)
+        self.assertEqual(plan.header_range, f"A1:{column_letter(len(call_sheet_header()))}{CALL_HEADER_ROW}")
+        self.assertEqual(plan.data_range.split(":")[0], f"A{CALL_DATA_START_ROW}")
+        self.assertEqual(client.cleared, [])
+        self.assertEqual([item[:2] for item in client.writes], [(CALL_SHEET, "A1")])
 
     def test_dry_run_shows_plan_and_does_not_touch_sheet(self) -> None:
         first = _minimal_report(calls=(_call(),))
@@ -948,6 +1216,74 @@ class DailyCycleTests(TemporaryStoreTestCase):
         self.assertIn("mark_key", str(caught.exception))
         self.assertEqual(client.cleared, [])
         self.assertEqual(client.writes, [])
+
+    def test_marks_are_read_from_old_layout_header_in_row_one(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _legacy_flat_client(report)
+        headers = list(call_sheet_header())
+        client.sheets[CALL_SHEET][1][headers.index("Как связались")] = "звонок"
+
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        self.assertEqual((synced.marks_read, synced.marks_stored), (1, 1))
+        self.assertEqual(
+            self.contact_store.get_mark("mk-1")["contact_status"], "call"
+        )
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+    def test_marks_are_read_from_new_layout_header_in_row_nine(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        _set_cell(client, 1, "Как связались", "WhatsApp")
+
+        synced = read_call_sheet_marks(
+            client,
+            contact_store=self.contact_store,
+            company_id=COMPANY,
+            work_date=DAY,
+        )
+
+        self.assertEqual((synced.marks_read, synced.marks_stored), (1, 1))
+        self.assertEqual(
+            self.contact_store.get_mark("mk-1")["contact_status"], "whatsapp"
+        )
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+
+    def test_sheet_without_mark_key_stops_and_stays_untouched(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        rows = [["Кого позвать"], ["Дата работы", "18.11.2026"], ["Клиент", "Анна"]]
+        client = FakeSheetsClient({CALL_SHEET: rows})
+        before = [list(row) for row in client.sheets[CALL_SHEET]]
+
+        with self.assertRaises(DailyReportSheetsError) as caught:
+            read_call_sheet_marks(
+                client,
+                contact_store=self.contact_store,
+                company_id=COMPANY,
+                work_date=DAY,
+            )
+        self.assertIn("mark_key", str(caught.exception))
+
+        with self.assertRaises(DailyReportSheetsError) as rewrite_error:
+            rewrite_call_sheet(
+                report,
+                client=client,
+                contact_store=self.contact_store,
+                synced=None,
+                reset_sheet=True,
+            )
+        self.assertIn("mark_key", str(rewrite_error.exception))
+        self.assertEqual(client.sheets[CALL_SHEET], before)
+        self.assertEqual(client.cleared, [])
+        self.assertEqual(client.writes, [])
+        self.assertEqual(client.batches, [])
 
     def test_mark_columns_without_key_column_stop_before_cleaning(self) -> None:
         headers = [name for name in call_sheet_header() if name != "client_key"]
@@ -1024,11 +1360,11 @@ class DailyCycleTests(TemporaryStoreTestCase):
         values = call_row_values(report, report.calls[0])
         expected = [str(values.get(name) or "") for name in headers]
         grid = client.sheets[CALL_SHEET]
-        self.assertEqual(grid[0], headers)
-        self.assertEqual(len(grid[1]), len(headers))
-        self.assertEqual(grid[1], expected)
+        self.assertEqual(grid[CALL_HEADER_ROW - 1], headers)
+        self.assertEqual(len(grid[CALL_DATA_START_ROW - 1]), len(headers))
+        self.assertEqual(grid[CALL_DATA_START_ROW - 1], expected)
 
-    def test_flat_sheet_rewrite_has_no_release_blocks(self) -> None:
+    def test_flat_sheet_rewrite_keeps_header_rows_and_replaces_clients(self) -> None:
         first = _minimal_report(calls=(_call(),))
         client = _flat_client(first)
         _set_cell(client, 1, "Комментарий", "пометка")
@@ -1053,12 +1389,13 @@ class DailyCycleTests(TemporaryStoreTestCase):
         )
 
         grid = client.sheets[CALL_SHEET]
-        self.assertEqual(grid[0], list(call_sheet_header()))
-        self.assertEqual(len(grid), 3)
-        self.assertFalse(any(row and row[0] == CALL_TITLE for row in grid))
-        self.assertFalse(any(row and row[0] == "Дата работы" for row in grid))
+        self.assertEqual(grid[0][0], CALL_TITLE)
+        self.assertEqual(grid[CALL_HEADER_ROW - 1], list(call_sheet_header()))
+        self.assertEqual(len(grid), CALL_DATA_START_ROW - 1 + 2)
+        self.assertEqual(grid[CALL_DATA_START_ROW - 1][0], "1")
+        self.assertEqual(grid[CALL_DATA_START_ROW][0], "2")
 
-    def test_empty_sheet_gets_header_in_row_one(self) -> None:
+    def test_empty_sheet_gets_full_layout_from_row_one(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = FakeSheetsClient()
         headers = list(call_sheet_header())
@@ -1078,11 +1415,13 @@ class DailyCycleTests(TemporaryStoreTestCase):
 
         self.assertEqual([item[:2] for item in client.writes], [(CALL_SHEET, "A1")])
         self.assertEqual(client.cleared, [])
-        self.assertEqual(client.sheets[CALL_SHEET][0], headers)
+        self.assertEqual(client.sheets[CALL_SHEET][0][0], CALL_TITLE)
+        self.assertEqual(client.sheets[CALL_SHEET][CALL_HEADER_ROW - 1], headers)
+        self.assertEqual(len(client.sheets[CALL_SHEET]), CALL_DATA_START_ROW - 1 + 1)
         self.assertEqual(plan.rows_to_write, 1)
         self.assertFalse(plan.reset_sheet)
 
-    def test_block_layout_is_not_cleared(self) -> None:
+    def test_sheet_without_column_header_is_not_cleared(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = FakeSheetsClient({CALL_SHEET: [["Дата работы", "18.11.2026"]]})
         synced = SheetMarksSync(
@@ -1101,10 +1440,10 @@ class DailyCycleTests(TemporaryStoreTestCase):
                 synced=synced,
             )
 
-        self.assertIn("не плоский", str(caught.exception))
-        self.assertIn("--reset-sheet", str(caught.exception))
+        self.assertIn("mark_key", str(caught.exception))
         self.assertEqual(client.cleared, [])
         self.assertEqual(client.writes, [])
+        self.assertEqual(client.batches, [])
 
     def test_block_sheet_with_marks_is_kept_without_reset_flag(self) -> None:
         report = _minimal_report(calls=(_call(),))
@@ -1165,8 +1504,8 @@ class DailyCycleTests(TemporaryStoreTestCase):
         self.assertEqual(client.cleared, [(CALL_SHEET, expected_clear)])
         self.assertEqual([item[:2] for item in client.writes], [(CALL_SHEET, "A1")])
         grid = client.sheets[CALL_SHEET]
-        self.assertEqual(grid[0], headers)
-        self.assertEqual(len(grid), 3)
+        self.assertEqual(grid[CALL_HEADER_ROW - 1], headers)
+        self.assertEqual(len(grid), CALL_DATA_START_ROW - 1 + 2)
         self.assertTrue(plan.reset_sheet)
         self.assertEqual(plan.rows_to_clear, len(before))
         self.assertEqual(plan.rows_to_write, 2)

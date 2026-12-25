@@ -26,6 +26,8 @@ from dashboard.daily_report import (  # noqa: E402
     call_sheet_header,
 )
 from dashboard.daily_report_sheets import (  # noqa: E402
+    CALL_HEADER_ROW,
+    CALL_TITLE,
     SUMMARY_TITLE,
     write_report_to_sheets,
 )
@@ -746,23 +748,45 @@ class _CycleSheetsClient:
         }
         self.cleared: list[tuple[str, str]] = []
         self.writes: list[tuple[str, str]] = []
+        self.requests: list[dict] = []
         self.fail_on = fail_on
+
+    @staticmethod
+    def _start_row(range_a1: str) -> int:
+        digits = "".join(char for char in str(range_a1 or "") if char.isdigit())
+        return max(int(digits or "1"), 1)
 
     def read_values(self, sheet: str, range_a1: str) -> list[list[str]]:
         del range_a1
         return [list(row) for row in self.sheets.get(sheet, [])]
 
+    def spreadsheet_sheets(self) -> list[dict]:
+        entries: list[dict] = []
+        for sheet_id, name in enumerate(self.sheets):
+            entries.append(
+                {
+                    "properties": {
+                        "sheetId": sheet_id,
+                        "title": name,
+                        "gridProperties": {"rowCount": 1000, "columnCount": 26},
+                    }
+                }
+            )
+        return entries
+
+    def batch_update(self, requests: list[dict]) -> dict:
+        for request in requests:
+            self.requests.append(request)
+        return {"replies": []}
+
     def clear_values(self, sheet: str, range_a1: str) -> dict[str, str]:
         if self.fail_on == sheet:
             raise RuntimeError(f"Google недоступен: {sheet}")
         self.cleared.append((sheet, range_a1))
-        target = str(range_a1 or "").strip().upper()
-        if target.startswith("A2"):
-            # Как в Google Таблицах: очистка с A2 не трогает строку 1.
-            existing = [list(row) for row in self.sheets.get(sheet, [])]
-            self.sheets[sheet] = existing[:1]
-        else:
-            self.sheets[sheet] = []
+        start = self._start_row(range_a1) - 1
+        existing = [list(row) for row in self.sheets.get(sheet, [])]
+        # Как в Google Таблицах: очистка с N-й строки не трогает строки выше.
+        self.sheets[sheet] = existing[:start]
         return {"clearedRange": range_a1}
 
     def write_values(
@@ -778,16 +802,17 @@ class _CycleSheetsClient:
             raise RuntimeError(f"Google недоступен: {sheet}")
         self.writes.append((sheet, range_a1))
         grid = [list(row) for row in values]
-        target = str(range_a1 or "").strip().upper()
-        if target.startswith("A2"):
-            existing = [list(row) for row in self.sheets.get(sheet, [])]
-            self.sheets[sheet] = existing[:1] + grid
-        else:
-            self.sheets[sheet] = grid
+        start = self._start_row(range_a1) - 1
+        existing = [list(row) for row in self.sheets.get(sheet, [])]
+        head = existing[:start]
+        while len(head) < start:
+            head.append([])
+        self.sheets[sheet] = head + grid
         return {"updatedRange": range_a1}
 
 
 def _cycle_sheet() -> dict[str, list[list[str]]]:
+    """Лист «Кого позвать» в текущей раскладке: шапка 1–9, клиент с 10-й."""
     headers = list(call_sheet_header())
     row = [""] * len(headers)
     for name, value in {
@@ -799,7 +824,20 @@ def _cycle_sheet() -> dict[str, list[list[str]]]:
         "Комментарий": "перезвонить утром",
     }.items():
         row[headers.index(name)] = value
-    return {CALL_SHEET: [headers, row]}
+    return {
+        CALL_SHEET: [
+            [CALL_TITLE],
+            ["Дата работы", "18.11.2026"],
+            ["Филиал", "Точка красоты (филиал 78021)"],
+            ["Администратор", "Иванова Мария"],
+            ["release_id", "DR-78021-20261117-01"],
+            ["Горизонт", "Сегодня 18.11"],
+            ["Сводка", "клиентов 1"],
+            [""],
+            headers,
+            row,
+        ]
+    }
 
 
 def _echo_builder(seen: list[dict]):
@@ -1133,11 +1171,11 @@ class DailyCycleGoogleWriteTests(unittest.TestCase):
             )
             self.assertEqual(client.cleared, [])
             calls = client.sheets[CALL_SHEET]
-            self.assertEqual(calls[0], list(call_sheet_header()))
-            self.assertEqual(len(calls), 1)
-            self.assertFalse(
-                any(row and row[0] == "Дата работы" for row in calls)
+            self.assertEqual(calls[0][0], CALL_TITLE)
+            self.assertEqual(
+                calls[CALL_HEADER_ROW - 1], list(call_sheet_header())
             )
+            self.assertEqual(len(calls), CALL_HEADER_ROW)
             summary = client.sheets[SUMMARY_SHEET]
             self.assertEqual(summary[0][0], SUMMARY_TITLE)
             self.assertEqual(
@@ -1208,7 +1246,8 @@ class DailyCycleGoogleWriteTests(unittest.TestCase):
                 [item[:2] for item in client.writes], [(CALL_SHEET, "A1")]
             )
             self.assertEqual(
-                client.sheets[CALL_SHEET][0], list(call_sheet_header())
+                client.sheets[CALL_SHEET][CALL_HEADER_ROW - 1],
+                list(call_sheet_header()),
             )
             self.assertEqual(client.sheets[SUMMARY_SHEET], [])
 

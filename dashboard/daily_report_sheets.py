@@ -180,6 +180,27 @@ CALL_WRAP_COLUMNS = (
     "Комментарий",
 )
 
+# Раскладка листа «Кого позвать» в суточном цикле: строки 1–8 — шапка отчёта
+# (заголовок и поля выпуска), строка 9 — названия столбцов, клиенты — с 10-й
+# строки. Шапка обновляется значениями каждый запуск, а очищаются и
+# заполняются только строки с 10-й: правка администратора живёт ниже шапки.
+CALL_HEADER_ROWS = 8
+CALL_HEADER_ROW = CALL_HEADER_ROWS + 1
+CALL_DATA_START_ROW = CALL_HEADER_ROW + 1
+# Строка названий столбцов ищется по наличию `mark_key` в первых строках
+# листа: так читаются обе раскладки — старая (шапка в строке 1) и текущая
+# (шапка в строке 9).
+CALL_HEADER_SCAN_ROWS = 15
+MARK_KEY_COLUMN = "mark_key"
+
+# Диаграмма загрузки мастеров на «Сводке»: данные берутся из готового блока
+# `report.gantt` (мастера со сменой и рассчитанной загрузкой), служебный блок
+# строк скрывается — как в XLSX. Новых расчётов нет.
+SUMMARY_CHART_TITLE = "Загрузка мастеров за день, %"
+SUMMARY_CHART_COLUMNS = ("Мастер", "Загрузка, %")
+SUMMARY_CHART_WIDTH_PX = 600
+SUMMARY_CHART_HEIGHT_PX = 320
+
 # Отметки администратора в таблице ↔ коды в SQLite (`contact_marks`).
 _SHEET_TO_DB_CONTACT = {
     "WhatsApp": "whatsapp",
@@ -790,6 +811,45 @@ def _call_sheet_rows(report: DailyReport) -> list[list[str]]:
     return rows
 
 
+def _horizon_text(report: DailyReport) -> str:
+    """Горизонт отчёта: дни блока выручки (сегодня, завтра, послезавтра)."""
+    days = [f"{item.label} {item.day:%d.%m}" for item in report.revenue.days]
+    return ", ".join(days) if days else NO_DATA
+
+
+def _call_summary_text(report: DailyReport) -> str:
+    """Сводные числа листа «Кого позвать»: что уже посчитано в выпуске."""
+    return (
+        f"клиентов {len(report.calls)}, окон {len(report.windows)}, "
+        f"проблемных записей {len(report.problems)}, "
+        f"мастеров {len(report.gantt)}"
+    )
+
+
+def _call_sheet_header_rows(report: DailyReport) -> list[list[str]]:
+    """Шапка листа «Кого позвать»: строки 1–8 и названия столбцов в строке 9.
+
+    Значения те же, что в выпуске (`release_id`, филиал, администратор), плюс
+    горизонт и сводные числа. Новых расчётов нет: числа — размеры готовых
+    разделов выпуска. Шапка обновляется значениями каждый запуск, поэтому
+    дата и `release_id` на листе не устаревают.
+    """
+    header = report.header
+    rows: list[list[str]] = [[CALL_TITLE]]
+    for label, value in (
+        ("Дата работы", f"{header.work_date_text} ({_weekday(header.work_date)})"),
+        ("Филиал", _branch_text(report)),
+        ("Администратор", header.admin_title or "—"),
+        ("release_id", str(header.release_id)),
+        ("Горизонт", _horizon_text(report)),
+        ("Сводка", _call_summary_text(report)),
+    ):
+        rows.append([label, value])
+    rows.append([""])
+    rows.append(list(call_sheet_header()))
+    return rows
+
+
 # --- блоки листа: разбор, замена, сохранение полей администратора ---------
 
 
@@ -999,6 +1059,328 @@ def _sheet_ids(client: Any, titles: Sequence[str]) -> dict[str, int]:
             except Exception:  # noqa: BLE001
                 pass
     return result
+
+
+@dataclass(frozen=True)
+class SheetFormatReset:
+    """Итог сброса формата листа: что снято по размеру сетки."""
+
+    sheet: str
+    sheet_id: int
+    rows: int
+    columns: int
+    unmerged: int
+    rules_deleted: int
+
+
+def _sheet_meta(client: Any) -> dict[str, dict[str, Any]]:
+    """Листы таблицы с разметкой по названию (`spreadsheet_sheets`)."""
+    getter = getattr(client, "spreadsheet_sheets", None)
+    if getter is None:
+        return {}
+    try:
+        sheets = getter() or ()
+    except Exception:  # noqa: BLE001 - поддельный клиент без метода
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for item in sheets:
+        if not isinstance(item, Mapping):
+            continue
+        props = sheet_properties(item)
+        title = str(props.get("title") or "").strip()
+        if title:
+            result[title] = dict(item)
+    return result
+
+
+def reset_sheet_format(
+    client: Any,
+    sheet: str,
+    *,
+    log: Callable[[str], None] | None = None,
+) -> SheetFormatReset | None:
+    """Снять формат листа на всём его размере — до записи значений.
+
+    Размер берётся из `gridProperties` листа, а не из фиксированного A1:J50:
+    иначе ниже последней строки остаются старые форматы и выделения. Одним
+    `batchUpdate` снимаются объединения ячеек (`unmergeCells`), формат всех
+    ячеек сетки (`repeatCell` с `fields=userEnteredFormat`) и правила
+    условного форматирования (`deleteConditionalFormatRule`). Значения не
+    трогаются; повторный вызов ничего не меняет. Если свойства листа
+    недоступны, сброс пропускается: размер сетки не угадывается.
+    """
+    title = str(sheet or "").strip()
+    if not title:
+        raise DailyReportSheetsError("сброс формата: не задано имя листа.")
+    batch = getattr(client, "batch_update", None)
+    meta = _sheet_meta(client).get(title)
+    props = sheet_properties(meta) if meta else {}
+    sheet_id = props.get("sheetId")
+    if sheet_id is None:
+        sheet_id = _sheet_ids(client, (title,)).get(title)
+    if sheet_id is None or batch is None:
+        if log is not None:
+            log(f"лист «{title}»: сброс формата пропущен — нет свойств листа.")
+        return None
+    grid = props.get("gridProperties") or {}
+    try:
+        rows = int(grid.get("rowCount") or 0)
+        columns = int(grid.get("columnCount") or 0)
+    except (TypeError, ValueError):
+        rows, columns = 0, 0
+    if rows <= 0 or columns <= 0:
+        if log is not None:
+            log(
+                f"лист «{title}»: сброс формата пропущен — нет размеров сетки "
+                "(gridProperties)."
+            )
+        return None
+    request_sheet_id = int(sheet_id)
+    merges = list((meta or {}).get("merges") or ())
+    rules = list((meta or {}).get("conditionalFormats") or ())
+    requests: list[dict[str, Any]] = []
+    if merges:
+        requests.append(
+            {
+                "unmergeCells": {
+                    "range": {
+                        "sheetId": request_sheet_id,
+                        "startRowIndex": 0,
+                        "endRowIndex": rows,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": columns,
+                    }
+                }
+            }
+        )
+    requests.append(
+        build_repeat_cell_request(
+            request_sheet_id,
+            start_row=0,
+            end_row=rows,
+            start_column=0,
+            end_column=columns,
+            cell_format={},
+            fields="userEnteredFormat",
+        )
+    )
+    for index in range(len(rules) - 1, -1, -1):
+        requests.append(
+            {
+                "deleteConditionalFormatRule": {
+                    "sheetId": request_sheet_id,
+                    "index": index,
+                }
+            }
+        )
+    batch(requests)
+    if log is not None:
+        log(
+            f"лист «{title}»: сброс формата по сетке {rows}×{columns} — "
+            f"объединений снято {len(merges)}, правил условного "
+            f"форматирования удалено {len(rules)}."
+        )
+    return SheetFormatReset(
+        sheet=title,
+        sheet_id=request_sheet_id,
+        rows=rows,
+        columns=columns,
+        unmerged=len(merges),
+        rules_deleted=len(rules),
+    )
+
+
+def _summary_chart_rows(report: DailyReport) -> list[list[str]]:
+    """Данные диаграммы: мастера со сменой и рассчитанной загрузкой.
+
+    Те же строки, что попадают в диаграмму XLSX: мастер без подтверждённой
+    смены или без расчёта не рисуется — «нет данных» не равно нулю.
+    """
+    return [
+        [item.staff_name, _cell(item.load_percent)]
+        for item in report.gantt
+        if item.shift_known and item.load_percent is not None
+    ]
+
+
+def _source_range(
+    sheet_id: int, start_row: int, end_row: int, column: int
+) -> dict[str, Any]:
+    """`sourceRange` диаграммы: один столбец листа от строки до строки."""
+    return {
+        "sources": [
+            {
+                "sheetId": int(sheet_id),
+                "startRowIndex": int(start_row),
+                "endRowIndex": int(end_row),
+                "startColumnIndex": int(column),
+                "endColumnIndex": int(column) + 1,
+            }
+        ]
+    }
+
+
+def _summary_chart_request(
+    sheet_id: int,
+    *,
+    start_row: int,
+    end_row: int,
+    anchor_row: int,
+    anchor_column: int,
+) -> dict[str, Any]:
+    """`addChart`: столбчатая диаграмма загрузки мастеров."""
+    return {
+        "addChart": {
+            "chart": {
+                "spec": {
+                    "title": SUMMARY_CHART_TITLE,
+                    "basicChart": {
+                        "chartType": "COLUMN",
+                        "legendPosition": "NO_LEGEND",
+                        "headerCount": 1,
+                        "domains": [
+                            {
+                                "domain": {
+                                    "sourceRange": _source_range(
+                                        sheet_id, start_row, end_row, 0
+                                    )
+                                }
+                            }
+                        ],
+                        "series": [
+                            {
+                                "series": {
+                                    "sourceRange": _source_range(
+                                        sheet_id, start_row, end_row, 1
+                                    )
+                                },
+                                "targetAxis": "LEFT_AXIS",
+                            }
+                        ],
+                        "axis": [
+                            {
+                                "position": "BOTTOM_AXIS",
+                                "title": SUMMARY_CHART_COLUMNS[0],
+                            },
+                            {
+                                "position": "LEFT_AXIS",
+                                "title": SUMMARY_CHART_COLUMNS[1],
+                                "viewWindowOptions": {
+                                    "viewWindowMin": 0,
+                                    "viewWindowMax": 100,
+                                },
+                            },
+                        ],
+                    },
+                },
+                "position": {
+                    "overlayPosition": {
+                        "anchorCell": {
+                            "sheetId": int(sheet_id),
+                            "rowIndex": int(anchor_row),
+                            "columnIndex": int(anchor_column),
+                        },
+                        "widthPixels": SUMMARY_CHART_WIDTH_PX,
+                        "heightPixels": SUMMARY_CHART_HEIGHT_PX,
+                    }
+                },
+            }
+        }
+    }
+
+
+def apply_summary_chart(
+    client: Any,
+    sheet: str,
+    report: DailyReport,
+    *,
+    block_start_row: int,
+    anchor_row: int,
+    anchor_column: int,
+    log: Callable[[str], None] | None = None,
+) -> bool:
+    """Диаграмма загрузки мастеров на листе «Сводка».
+
+    Прежние диаграммы листа удаляются (`deleteEmbeddedObject`), затем
+    создаётся одна: повторный запуск не оставляет двух версий. Источник —
+    служебный блок строк (мастер и числовая загрузка), сами эти строки
+    скрываются. Если мастеров с рассчитанной загрузкой нет, диаграмма не
+    строится, а старые всё равно удаляются. Ошибка Google API превращается в
+    `DailyReportSheetsError` — в цикле это код возврата 4.
+    """
+    title = str(sheet or "").strip()
+    batch = getattr(client, "batch_update", None)
+    meta = _sheet_meta(client).get(title)
+    props = sheet_properties(meta) if meta else {}
+    sheet_id = props.get("sheetId")
+    if sheet_id is None:
+        sheet_id = _sheet_ids(client, (title,)).get(title)
+    if sheet_id is None or batch is None:
+        if log is not None:
+            log(f"лист «{title}»: диаграмма пропущена — нет свойств листа.")
+        return False
+    request_sheet_id = int(sheet_id)
+    grid = props.get("gridProperties") or {}
+    row_count = int(grid.get("rowCount") or 0)
+    column_count = int(grid.get("columnCount") or 0)
+    if column_count > 0:
+        anchor_column = min(int(anchor_column), column_count - 1)
+    if row_count > 0:
+        anchor_row = min(int(anchor_row), row_count - 1)
+    requests: list[dict[str, Any]] = []
+    for chart in (meta or {}).get("charts") or ():
+        chart_id = chart.get("chartId") if isinstance(chart, Mapping) else None
+        if chart_id is not None:
+            requests.append({"deleteEmbeddedObject": {"objectId": int(chart_id)}})
+    removed = len(requests)
+    rows = _summary_chart_rows(report)
+    if not rows:
+        if requests:
+            batch(requests)
+        if log is not None:
+            log(
+                f"лист «{title}»: мастеров с рассчитанной загрузкой нет — "
+                f"диаграмма не строится (прежних удалено {removed})."
+            )
+        return False
+    start_row = int(block_start_row) + 1
+    end_row = start_row + 1 + len(rows)
+    requests.append(
+        _summary_chart_request(
+            request_sheet_id,
+            start_row=start_row,
+            end_row=end_row,
+            anchor_row=anchor_row,
+            anchor_column=anchor_column,
+        )
+    )
+    requests.append(
+        {
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": request_sheet_id,
+                    "dimension": "ROWS",
+                    "startIndex": int(block_start_row),
+                    "endIndex": end_row,
+                },
+                "properties": {"hiddenByUser": True},
+                "fields": "hiddenByUser",
+            }
+        }
+    )
+    try:
+        batch(requests)
+    except Exception as exc:  # noqa: BLE001 - ошибка Google API
+        raise DailyReportSheetsError(
+            f"лист «{title}»: диаграмма «{SUMMARY_CHART_TITLE}» не создана — "
+            f"{exc}"
+        ) from exc
+    if log is not None:
+        log(
+            f"лист «{title}»: диаграмма «{SUMMARY_CHART_TITLE}» — мастеров "
+            f"{len(rows)}, прежних диаграмм удалено {removed}."
+        )
+    return True
 
 
 def _apply_sheet_format(
@@ -1256,73 +1638,54 @@ class SheetRewritePlan:
     marks_stored: int
     dry_run: bool
     reset_sheet: bool = False
+    header_range: str = ""
+    data_range: str = ""
+
+
+def _call_header_position(
+    rows: Sequence[Sequence[str]], headers: Sequence[str]
+) -> int | None:
+    """Строка названий столбцов листа (0-based) в первых строках листа.
+
+    Сначала ищется полное совпадение с `call_sheet_header()`, затем — любая
+    строка с `mark_key`: так читаются обе раскладки сразу, старая (шапка в
+    строке 1) и текущая (шапка в строке 9). `None` — шапки нет, лист менять
+    нельзя.
+    """
+    expected = list(headers)
+    width = len(expected)
+    for index, row in enumerate(rows[:CALL_HEADER_SCAN_ROWS]):
+        cells = [_cell(value) for value in row]
+        padded = cells[:width] + [""] * max(0, width - len(cells))
+        if padded[:width] == expected:
+            return index
+    for index, row in enumerate(rows[:CALL_HEADER_SCAN_ROWS]):
+        if any(_cell(value).strip() == MARK_KEY_COLUMN for value in row):
+            return index
+    return None
 
 
 def _call_sheet_layout(
     rows: Sequence[Sequence[str]], headers: Sequence[str]
 ) -> str:
-    """Раскладка листа «Кого позвать»: empty, flat, blocks или unknown.
+    """Раскладка листа «Кого позвать»: empty, flat, legacy или unknown.
 
-    `flat` — шапка в строке 1 и данные с A2 (формат суточного цикла);
-    `blocks` — прежний формат блоков выпуска; `unknown` — шапка не распознана,
-    и менять такой лист нельзя.
+    `flat` — текущая раскладка суточного цикла: шапка столбцов в строке 9,
+    клиенты — с 10-й строки; `legacy` — шапка нашлась в другом месте (старая
+    раскладка с шапкой в строке 1 или блоки выпусков); `unknown` — `mark_key`
+    в начале листа нет, и менять такой лист нельзя.
     """
-    if not rows:
+    if not rows or all(_is_blank_row(row) for row in rows):
         return "empty"
+    position = _call_header_position(rows, headers)
+    if position is None:
+        return "unknown"
+    if position != CALL_HEADER_ROW - 1:
+        return "legacy"
     width = len(headers)
-    first = list(rows[0])[:width] + [""] * max(0, width - len(rows[0]))
-    if first[:width] == list(headers):
-        return "flat"
-    for block in _split_blocks(rows):
-        if _call_header_index(block, headers) is not None:
-            return "blocks"
-    return "unknown"
-
-
-def _call_data_rows(
-    rows: Sequence[Sequence[str]], headers: Sequence[str]
-) -> list[Sequence[str]]:
-    """Строки данных листа: плоский формат или блоки выпусков (по порядку)."""
-    layout = _call_sheet_layout(rows, headers)
-    if layout == "empty":
-        return []
-    if layout == "flat":
-        return list(rows[1:])
-    if layout == "unknown":
-        raise DailyReportSheetsError(
-            "лист «Кого позвать»: шапка не распознана — в строке 1 нет "
-            "столбцов отчёта и нет блоков выпуска. Лист не изменён."
-        )
-    collected: list[tuple[str, Sequence[Sequence[str]]]] = []
-    for block in _split_blocks(rows):
-        header_index = _call_header_index(block, headers)
-        if header_index is None:
-            continue
-        formed = ""
-        for row in block:
-            if len(row) >= 2 and str(row[0]).strip() == "Сформирован":
-                formed = str(row[1]).strip()
-        collected.append((formed, block[header_index + 1 :]))
-    data: list[Sequence[str]] = []
-    for _formed, block_rows in sorted(collected, key=lambda item: item[0]):
-        data.extend(block_rows)
-    return data
-
-
-def _call_header_row(
-    rows: Sequence[Sequence[str]], headers: Sequence[str]
-) -> list[str] | None:
-    """Фактическая строка шапки листа: строка 1 (flat) или шапка блока."""
-    layout = _call_sheet_layout(rows, headers)
-    if layout == "flat":
-        return list(rows[0])
-    if layout != "blocks":
-        return None
-    for block in _split_blocks(rows):
-        header_index = _call_header_index(block, headers)
-        if header_index is not None:
-            return list(block[header_index])
-    return None
+    cells = [_cell(value) for value in list(rows[position])[:width]]
+    padded = cells + [""] * max(0, width - len(cells))
+    return "flat" if padded[:width] == list(headers) else "legacy"
 
 
 def _marks_by_key(
@@ -1330,24 +1693,24 @@ def _marks_by_key(
 ) -> dict[str, dict[str, str]]:
     """Отметки администратора из листа по `mark_key`.
 
+    Строка названий столбцов ищется по `mark_key` в первых строках листа,
+    поэтому читаются обе раскладки: старая (шапка в строке 1) и текущая
+    (шапка в строке 9). Данные — всё, что ниже найденной строки.
+
     Пустые ячейки не попадают в результат, поэтому не затирают сохранённые.
     Отметка без `mark_key` или `client_key` — ошибка: иначе её нельзя записать
     в SQLite, а очистка листа уничтожила бы правку администратора.
     """
-    layout = _call_sheet_layout(rows, headers)
-    if layout == "empty":
-        return {}
-    header_row = _call_header_row(rows, headers)
-    if header_row is None:
-        # Шапка с недостающими столбцами: в строке 1 есть известные заголовки
-        # отчёта, но полного совпадения нет (например, удалён `mark_key`).
-        candidate = list(rows[0]) if rows else []
-        if not (set(candidate) & set(headers)):
-            raise DailyReportSheetsError(
-                "лист «Кого позвать»: шапка не распознана — в строке 1 нет "
-                "столбцов отчёта и нет блоков выпуска. Лист не изменён."
-            )
-        header_row = candidate
+    position = _call_header_position(rows, headers) if rows else None
+    if position is None:
+        if not rows or all(_is_blank_row(row) for row in rows):
+            return {}
+        raise DailyReportSheetsError(
+            f"в листе «{CALL_SHEET}» нет столбца «{MARK_KEY_COLUMN}» в первых "
+            f"{CALL_HEADER_SCAN_ROWS} строках: строку отметок не найти. "
+            "Лист не изменён."
+        )
+    header_row = [_cell(value).strip() for value in rows[position]]
     for name in ("mark_key", "client_key"):
         if name not in header_row:
             raise DailyReportSheetsError(
@@ -1361,26 +1724,22 @@ def _marks_by_key(
             + ", ".join(missing)
             + ". Лист не изменён."
         )
-    index = {name: header_row.index(name) for name in header_row}
+    columns = {name: header_row.index(name) for name in header_row}
     width = len(header_row)
     marks: dict[str, dict[str, str]] = {}
-    data: list[Sequence[str]] = (
-        list(rows[1:])
-        if layout in ("flat", "unknown")
-        else _call_data_rows(rows, headers)
-    )
+    data: Sequence[Sequence[str]] = rows[position + 1 :]
     for row_no, row in enumerate(data, start=1):
         cells = list(row)[:width] + [""] * max(0, width - len(row))
-        values = {name: cells[index[name]].strip() for name in CALL_ADMIN_COLUMNS}
+        values = {name: cells[columns[name]].strip() for name in CALL_ADMIN_COLUMNS}
         if not any(values.values()):
             continue
-        key = cells[index["mark_key"]].strip()
+        key = cells[columns["mark_key"]].strip()
         if not key:
             raise DailyReportSheetsError(
                 f"в листе «Кого позвать» есть отметка без mark_key "
                 f"(строка данных {row_no}). Лист не изменён."
             )
-        client_key = cells[index["client_key"]].strip()
+        client_key = cells[columns["client_key"]].strip()
         if not client_key:
             raise DailyReportSheetsError(
                 f"в листе «Кого позвать» есть отметка без client_key "
@@ -1400,8 +1759,8 @@ def _marks_by_key(
         if comment:
             entry["comment"] = comment
         for field, name in _ROW_FIELDS:
-            if name in index and not entry.get(field):
-                entry[field] = cells[index[name]].strip()
+            if name in columns and not entry.get(field):
+                entry[field] = cells[columns[name]].strip()
     return marks
 
 
@@ -1495,15 +1854,32 @@ def rewrite_summary_sheet(
     """Полностью перезаписать лист «Сводка» оперативным снимком.
 
     Содержимое берётся из той же сборки, что и в `write_daily_report_sheets`
-    (`_summary_block`: тот же порядок и значения). Лист очищается целиком и
-    пишется с A1, поэтому повторный запуск не добавляет блоки. Отметок и
-    данных клиентов на листе нет. Оформление (ширины, перенос, диаграммы) не
-    создаётся и не сбрасывается: меняются только значения.
+    (`_summary_block`: тот же порядок и значения). Перед записью формат листа
+    сбрасывается на всей сетке (`reset_sheet_format`): старые объединения,
+    выделения и правила ниже последней строки не остаются. Затем лист
+    очищается целиком и пишется с A1, поэтому повторный запуск не добавляет
+    блоки. Отметок и данных клиентов на листе нет.
+
+    Под снимком, через пустую строку, пишется служебный блок диаграммы
+    (мастер и числовая загрузка), он скрывается; диаграмма «Загрузка мастеров
+    за день, %» создаётся заново, прежние диаграммы листа удаляются. Новых
+    расчётов нет: числа берутся из готового `report.gantt`. При `dry_run`
+    ничего не пишется — показываются только диапазоны и число строк.
     """
     sheet = str(sheet_summary or "").strip() or SUMMARY_SHEET
     grid = [list(row) for row in _summary_block(report)]
     width = max([1] + [len(row) for row in grid])
     padded = [row + [""] * (width - len(row)) for row in grid]
+    chart_rows = _summary_chart_rows(report)
+    block_start: int | None = None
+    payload = list(padded)
+    if chart_rows:
+        block_start = len(padded) + 1
+        payload.append([""] * width)
+        payload.append([SUMMARY_CHART_TITLE] + [""] * (width - 1))
+        payload.append(list(SUMMARY_CHART_COLUMNS) + [""] * (width - 2))
+        for name, value in chart_rows:
+            payload.append([name, value] + [""] * (width - 2))
 
     def emit(text: str) -> None:
         if log is not None:
@@ -1513,31 +1889,41 @@ def rewrite_summary_sheet(
     used_rows = len(rows)
     used_width = max([width] + [len(row) for row in rows])
     clear_range = (
-        f"A1:{column_letter(used_width)}{max(used_rows, len(padded))}"
+        f"A1:{column_letter(used_width)}{max(used_rows, len(payload))}"
         if used_rows >= 1
         else None
     )
     detail = (
         f"лист «{sheet}»: очищен целиком ({clear_range or 'нечего'}), "
-        f"записано {len(padded)} строк × {width} столбцов с A1"
+        f"записано {len(payload)} строк × {width} столбцов с A1"
     )
     if dry_run:
         emit(f"пробный запуск, лист не изменён: {detail}")
     else:
+        reset_sheet_format(client, sheet, log=emit)
         if clear_range is not None:
             answer = client.clear_values(sheet, clear_range)
             emit(f"clear {clear_range} -> {_api_answer(answer)}")
-        if padded:
-            answer = client.write_values(sheet, "A1", padded)
-            emit(f"update A1 ({len(padded)} строк) -> {_api_answer(answer)}")
+        if payload:
+            answer = client.write_values(sheet, "A1", payload)
+            emit(f"update A1 ({len(payload)} строк) -> {_api_answer(answer)}")
         emit(detail)
+        apply_summary_chart(
+            client,
+            sheet,
+            report,
+            block_start_row=block_start if block_start is not None else 0,
+            anchor_row=0,
+            anchor_column=max(used_width, width),
+            log=emit,
+        )
     return SheetSummaryPlan(
         company_id=report.header.company_id,
         sheet=sheet,
         clear_range=clear_range,
-        write_range=f"A1:{column_letter(width)}{max(len(padded), 1)}",
+        write_range=f"A1:{column_letter(width)}{max(len(payload), 1)}",
         rows_to_clear=used_rows,
-        rows_to_write=len(padded),
+        rows_to_write=len(payload),
         columns=width,
         dry_run=dry_run,
     )
@@ -1555,16 +1941,21 @@ def rewrite_call_sheet(
     reset_sheet: bool = False,
     log: Callable[[str], None] | None = None,
 ) -> SheetRewritePlan:
-    """Шаг 5 суточного цикла: очистить лист с A2 и записать новые строки.
+    """Шаг 5 суточного цикла: очистить лист с 10-й строки и записать клиентов.
 
-    Строка 1 — шапка столбцов: она не очищается и не перезаписывается, новые
-    строки пишутся в A2. Перед очисткой сверяются числа прочитанных из листа и
-    записанных в SQLite отметок; при расхождении лист не меняется. При
-    `dry_run` лист только читается.
+    Строки 1–9 — шапка листа (шапка отчёта и названия столбцов): она
+    обновляется значениями каждый запуск и не очищается. Клиенты пишутся с
+    10-й строки; очищается и заполняется только диапазон с A10, поэтому
+    отметки администратора ниже шапки не теряются. Перед очисткой сверяются
+    числа прочитанных из листа и записанных в SQLite отметок; при расхождении
+    лист не меняется. При `dry_run` лист только читается — показываются
+    диапазоны и число строк.
 
-    `reset_sheet` — одноразовый перевод листа из блочного формата: весь лист
-    (включая строку 1) очищается, шапка `call_sheet_header()` пишется в A1,
-    строки — с A2. Без флага блочный лист не очищается.
+    `reset_sheet` — одноразовый сброс раскладки: нужен только когда шапка
+    листа не совпадает с текущей (старая раскладка с шапкой в строке 1 или
+    блоки выпусков). Тогда формат листа сбрасывается на всей сетке
+    (`reset_sheet_format`), лист очищается целиком, шапка пишется с A1,
+    клиенты — с A10. Без флага лист с чужой шапкой не меняется.
     """
     sheet = str(sheet_calls or "").strip() or CALL_SHEET
     headers = list(call_sheet_header())
@@ -1575,12 +1966,22 @@ def rewrite_call_sheet(
 
     rows = _read_sheet(client, sheet)
     layout = _call_sheet_layout(rows, headers)
-    reset_layout = layout in ("blocks", "unknown")
+    if layout == "unknown":
+        raise DailyReportSheetsError(
+            f"лист «{sheet}»: в первых {CALL_HEADER_SCAN_ROWS} строках нет "
+            f"столбца «{MARK_KEY_COLUMN}» — строку отметок не найти. "
+            "Лист не изменён."
+        )
+    reset_layout = layout == "legacy"
     if reset_layout and not reset_sheet:
         raise DailyReportSheetsError(
-            f"лист «{sheet}»: формат не плоский ({layout}) — очистить с A2 "
-            "без потери данных нельзя. Лист не изменён. Для одноразового "
-            "перевода листа в плоский формат запустите с --reset-sheet."
+            f"лист «{sheet}»: шапка не совпадает с текущей раскладкой "
+            f"(строки 1–{CALL_HEADER_ROWS} — шапка отчёта, строка "
+            f"{CALL_HEADER_ROW} — названия столбцов, клиенты с "
+            f"{CALL_DATA_START_ROW}-й) — очистить с {CALL_DATA_START_ROW}-й "
+            "строки без потери данных нельзя. Лист не изменён. Для "
+            "одноразового сброса формата и перевода листа в текущую раскладку "
+            "запустите с --reset-sheet."
         )
     if synced is not None:
         if synced.company_id and synced.company_id != report.header.company_id:
@@ -1621,78 +2022,97 @@ def rewrite_call_sheet(
     grid = [
         list(row) for row in _call_sheet_rows(report) if _has_values(row[1:])
     ]
-    width = max([len(headers)] + [len(row) for row in grid] + [1])
+    header_rows = _call_sheet_header_rows(report)
+    width = max(
+        [len(headers)]
+        + [len(row) for row in header_rows]
+        + [len(row) for row in grid]
+        + [1]
+    )
     used_width = max([width] + [len(row) for row in rows])
     used_rows = len(rows)
     padded = [row + [""] * (width - len(row)) for row in grid]
+    header_payload = [row + [""] * (width - len(row)) for row in header_rows]
     header_text = (
         f"шапка {len(headers)} столбцов: «{headers[0]}» … «{headers[-1]}»"
     )
-    if reset_layout:
+    header_range = f"A1:{column_letter(width)}{len(header_payload)}"
+    data_range = (
+        f"A{CALL_DATA_START_ROW}:{column_letter(width)}"
+        f"{max(len(padded) + CALL_DATA_START_ROW - 1, CALL_DATA_START_ROW)}"
+    )
+    full_layout = reset_layout or layout == "empty"
+    if full_layout:
         clear_range = (
             f"A1:{column_letter(used_width)}{max(used_rows, 1)}"
             if used_rows >= 1
             else None
         )
-        rows_to_clear = used_rows
-        write_range = "A1"
-        payload = [headers, *padded]
+        rows_to_clear = used_rows if reset_layout else 0
+        payload = [*header_payload, *padded]
         detail = (
-            f"лист «{sheet}»: сброс формата — очищено {rows_to_clear} строк "
-            f"({clear_range or 'нечего'}), {header_text}, записано "
-            f"{len(padded)} строк × {width} столбцов с A2"
-        )
-    elif layout == "empty":
-        clear_range = None
-        rows_to_clear = 0
-        write_range = "A1"
-        payload = [headers, *padded]
-        detail = (
-            f"лист «{sheet}»: пуст — {header_text}, записано "
-            f"{len(padded)} строк × {width} столбцов с A2"
+            f"лист «{sheet}»: "
+            + ("сброс формата и раскладки" if reset_layout else "пуст")
+            + f" — очищено {rows_to_clear} строк ({clear_range or 'нечего'}), "
+            f"{header_text}, шапка в строках 1–{CALL_HEADER_ROW}, записано "
+            f"{len(padded)} строк × {width} столбцов с {CALL_DATA_START_ROW}-й"
         )
     else:
         clear_range = (
-            f"A2:{column_letter(used_width)}{used_rows}"
-            if used_rows >= 1
+            f"A{CALL_DATA_START_ROW}:{column_letter(used_width)}{used_rows}"
+            if used_rows >= CALL_DATA_START_ROW
             else None
         )
-        rows_to_clear = max(used_rows - 1, 0)
-        write_range = "A2"
+        rows_to_clear = max(used_rows - (CALL_DATA_START_ROW - 1), 0)
         payload = padded
         detail = (
             f"лист «{sheet}»: очищено {rows_to_clear} строк "
-            f"({clear_range or 'нечего'}), записано {len(padded)} строк "
-            f"× {width} столбцов с A2"
+            f"({clear_range or 'нечего'}), шапка обновлена (строки "
+            f"1–{CALL_HEADER_ROW}), записано {len(padded)} строк × {width} "
+            f"столбцов с {CALL_DATA_START_ROW}-й"
         )
     if dry_run:
         emit(f"пробный запуск, лист не изменён: {detail}")
-    else:
+    elif full_layout:
+        reset_sheet_format(client, sheet, log=emit)
         if clear_range is not None:
             answer = client.clear_values(sheet, clear_range)
             emit(f"clear {clear_range} -> {_api_answer(answer)}")
         if payload:
-            answer = client.write_values(sheet, write_range, payload)
+            answer = client.write_values(sheet, "A1", payload)
+            emit(f"update A1 ({len(payload)} строк) -> {_api_answer(answer)}")
+        emit(detail)
+    else:
+        answer = client.write_values(sheet, "A1", header_payload)
+        emit(
+            f"update A1 ({len(header_payload)} строк шапки) -> "
+            f"{_api_answer(answer)}"
+        )
+        if clear_range is not None:
+            answer = client.clear_values(sheet, clear_range)
+            emit(f"clear {clear_range} -> {_api_answer(answer)}")
+        if payload:
+            answer = client.write_values(
+                sheet, f"A{CALL_DATA_START_ROW}", payload
+            )
             emit(
-                f"update {write_range} ({len(payload)} строк) -> "
+                f"update A{CALL_DATA_START_ROW} ({len(payload)} строк) -> "
                 f"{_api_answer(answer)}"
             )
         emit(detail)
-    start_row = 1 if (reset_layout or layout == "empty") else 2
     return SheetRewritePlan(
         company_id=report.header.company_id,
         sheet=sheet,
         clear_range=clear_range,
-        write_range=(
-            f"A{start_row}:{column_letter(width)}"
-            f"{max(len(padded) + start_row - 1, start_row)}"
-        ),
+        write_range=data_range,
         rows_to_clear=rows_to_clear,
         rows_to_write=len(padded),
         marks_read=synced.marks_read if synced is not None else 0,
         marks_stored=synced.marks_stored if synced is not None else 0,
         dry_run=dry_run,
         reset_sheet=reset_layout,
+        header_range=header_range,
+        data_range=data_range,
     )
 
 
