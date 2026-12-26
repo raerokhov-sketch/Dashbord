@@ -884,8 +884,10 @@ def call_open_formula(row_number: int, headers: Sequence[str]) -> str:
 
     Канал берётся из столбца «Канал», ссылка — из скрытого столбца того же
     канала (`CALL_CHANNEL_LINK_COLUMNS`). Запись идёт через `USER_ENTERED`,
-    поэтому формула — в формате API: английские имена функций, запятая между
-    аргументами, `;` между строками массива-константы.
+    но разделитель аргументов — `;`: таблица в локали ru_RU понимает только
+    его, запятая даёт #ERROR! «Formula parse error». Имена функций английские;
+    массивы-константы только вертикальные (`;` между строками), горизонтальных
+    массивов нет — от локали они не зависят.
     """
     names = list(headers)
 
@@ -896,12 +898,12 @@ def call_open_formula(row_number: int, headers: Sequence[str]) -> str:
     phone = ref("Телефон")
     links = ";".join(ref(name) for name in CALL_CHANNEL_LINK_COLUMNS)
     choices = ";".join(f'"{name}"' for name in CALL_CHANNEL_CHOICES)
-    plain = ",".join(f'{channel}="{name}"' for name in CALL_PLAIN_CHANNELS)
+    plain = ";".join(f'{channel}="{name}"' for name in CALL_PLAIN_CHANNELS)
     return (
-        f"=IFERROR(IF(OR({plain}),"
-        f'{phone}&" — скопируйте номер",'
-        f"HYPERLINK(INDEX({{{links}}},MATCH({channel},{{{choices}}},0)),"
-        f'"Открыть: "&{channel})),'
+        f"=IFERROR(IF(OR({plain});"
+        f'{phone}&" — скопируйте номер";'
+        f"HYPERLINK(INDEX({{{links}}};MATCH({channel};{{{choices}}};0));"
+        f'"Открыть: "&{channel}));'
         f'"{CALL_OPEN_PROMPT}")'
     )
 

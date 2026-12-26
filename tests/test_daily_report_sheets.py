@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
@@ -1768,8 +1769,21 @@ class CallChannelTests(TemporaryStoreTestCase):
         self.assertNotIn("tel:", formula.lower())
         self.assertNotIn("sms:", formula.lower())
         self.assertIn("скопируйте номер", formula)
-        plain = ",".join(f'{channel}="{name}"' for name in CALL_PLAIN_CHANNELS)
-        self.assertIn(f"IF(OR({plain}),", formula)
+        plain = ";".join(f'{channel}="{name}"' for name in CALL_PLAIN_CHANNELS)
+        self.assertIn(f"IF(OR({plain});", formula)
+
+    def test_open_formula_uses_semicolon_argument_separator(self) -> None:
+        headers = list(call_sheet_header())
+
+        formula = call_open_formula(CALL_DATA_START_ROW, headers)
+        # Подписи в кавычках не считаются: проверяется только синтаксис
+        # аргументов и массивов.
+        without_text = re.sub(r'"[^"]*"', '""', formula)
+
+        self.assertNotIn(",", without_text)
+        self.assertIn(";", without_text)
+        for name in ("IFERROR(", "IF(", "OR(", "HYPERLINK(", "INDEX(", "MATCH("):
+            self.assertIn(name, formula)
 
     def test_hidden_links_and_channel_dropdown_go_to_batch_update(self) -> None:
         report = _minimal_report(calls=(_call(),))
