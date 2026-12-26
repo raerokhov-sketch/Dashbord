@@ -41,8 +41,10 @@ from dashboard.daily_report_sheets import (
     DailyReportSheetsError,
     SheetMarksSync,
     call_open_formula,
+    import_report_from_sheets,
     load_sheet_settings,
     read_call_sheet_marks,
+    read_report_from_sheets,
     reset_sheet_format,
     rewrite_call_sheet,
     rewrite_summary_sheet,
@@ -2004,6 +2006,222 @@ class CallChannelTests(TemporaryStoreTestCase):
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0]["range"]["startRowIndex"], data_index)
 
+
+
+HEADER_DAY = date(2026, 12, 26)
+HEADER_ADMIN = "Ерохов Н.Р."
+HEADER_RELEASE = "DR-183947-20261226-01"
+HEADER_BRANCH = "183947"
+HEADER_WINDOW = "2026-12-26T10:00:00+03:00"
+
+
+def _task_mark_key(client: str) -> str:
+    from dashboard.invite_marks import mark_key
+
+    return mark_key(
+        "11", HEADER_WINDOW, client, "Парикмахерский зал", company_id=HEADER_BRANCH
+    )
+
+
+def _task_summary_rows() -> list[list[str]]:
+    """Шапка «Сводки» из реального примера филиала 183947."""
+    return [
+        [SUMMARY_TITLE],
+        ["Дата работы", "26.12.2026 (суббота)"],
+        ["Салон", "Точка красоты (филиал 183947)"],
+        ["Администратор", HEADER_ADMIN],
+        [
+            "Выпуск",
+            "DR-183947-20261226-01 · задача daily-report-183947-20261226 · "
+            "сформирован 26.12.2026 09:14 (Europe/Moscow)",
+        ],
+    ]
+
+
+def _task_call_rows(
+    marks: dict[str, dict[str, str]] | None = None,
+) -> list[list[str]]:
+    """Лист «Кого позвать»: заголовки и строки клиентов с отметками."""
+    headers = list(call_sheet_header())
+    grid: list[list[str]] = [headers]
+    for client, mark in (marks or {}).items():
+        values = {
+            "Клиент": "Иван",
+            "Телефон": client,
+            "Мастер": "Анна",
+            "Категория": "Парикмахерский зал",
+            "release_id": HEADER_RELEASE,
+            "task_id": "daily-report-183947-20261226",
+            "mark_key": _task_mark_key(client),
+            "company_id": HEADER_BRANCH,
+            CALL_CHANNEL_COLUMN: "Что-то своё",
+            **mark,
+        }
+        grid.append([values.get(name, "") for name in headers])
+    return grid
+
+
+def _task_events(path: Path) -> list[dict]:
+    """События контактов из временной базы (пусто, если базы ещё нет)."""
+    import sqlite3
+
+    if not path.exists():
+        return []
+    connection = sqlite3.connect(path)
+    try:
+        connection.row_factory = sqlite3.Row
+        try:
+            found = connection.execute(
+                "SELECT client_key, contacted_at, kind, channel, admin_name,"
+                " release_id FROM contact_events ORDER BY client_key, kind"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+    finally:
+        connection.close()
+    return [dict(row) for row in found]
+
+
+class SheetReportImportTests(TemporaryStoreTestCase):
+    """Отметки из Google Таблицы → база тем же импортом, что XLSX."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        root = Path(self._temporary_directory.name)
+        self.events_path = root / "contact_events.sqlite3"
+        self.status_path = root / "admin_task_status.json"
+        self.logs: list[str] = []
+
+    def _client(self, summary=None, calls=None) -> FakeSheetsClient:
+        return FakeSheetsClient(
+            {
+                SUMMARY_SHEET: (
+                    _task_summary_rows() if summary is None else summary
+                ),
+                CALL_SHEET: (
+                    _task_call_rows(
+                        {
+                            "79160000011": {"Как связались": "WhatsApp"},
+                            "79160000012": {},
+                        }
+                    )
+                    if calls is None
+                    else calls
+                ),
+            }
+        )
+
+    def _import(self, client, **kwargs):
+        return import_report_from_sheets(
+            client,
+            company_id=HEADER_BRANCH,
+            status_path=self.status_path,
+            contact_log_path=self.events_path,
+            now=datetime(2026, 12, 26, 9, 30, tzinfo=timezone.utc),
+            log=self.logs.append,
+            **kwargs,
+        )
+
+    def test_reads_header_and_marks(self) -> None:
+        imported = read_report_from_sheets(self._client(), company_id=HEADER_BRANCH)
+
+        self.assertEqual(imported.work_date, HEADER_DAY)
+        self.assertEqual(imported.admin_name, HEADER_ADMIN)
+        self.assertEqual(imported.release_id, HEADER_RELEASE)
+        self.assertEqual(imported.task_id, "daily-report-183947-20261226")
+        self.assertEqual(len(imported.rows), 2)
+        self.assertEqual(imported.rows[0].contact_status, "whatsapp")
+        # «Канал» — только лист: в структуру импорта он не попадает.
+        self.assertFalse(hasattr(imported.rows[0], "channel"))
+
+    def test_google_header_layout_is_read_too(self) -> None:
+        summary = [
+            [SUMMARY_TITLE],
+            ["Дата работы", "26.12.2026 (суббота)"],
+            ["Филиал", "Точка красоты (филиал 183947)"],
+            ["Администратор", HEADER_ADMIN],
+            ["release_id", HEADER_RELEASE],
+            ["task_id", "daily-report-183947-20261226"],
+            ["Сформирован", "26.12.2026 09:14 (Europe/Moscow)"],
+        ]
+
+        imported = read_report_from_sheets(
+            self._client(summary=summary), company_id=HEADER_BRANCH
+        )
+
+        self.assertEqual(imported.work_date, HEADER_DAY)
+        self.assertEqual(imported.release_id, HEADER_RELEASE)
+        self.assertEqual(imported.admin_name, HEADER_ADMIN)
+
+    def test_events_get_admin_and_report_date(self) -> None:
+        result = self._import(self._client())
+
+        events = _task_events(self.events_path)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["client_key"], "79160000011")
+        self.assertEqual(events[0]["contacted_at"], "2026-12-26")
+        self.assertEqual(events[0]["admin_name"], HEADER_ADMIN)
+        self.assertEqual(events[0]["release_id"], HEADER_RELEASE)
+        self.assertEqual(events[0]["channel"], "whatsapp")
+        self.assertTrue(result.imported)
+        self.assertEqual(result.rows_with_marks, 1)
+        self.assertEqual(result.events_recorded, 1)
+        self.assertTrue(any("событий записано 1" in line for line in self.logs))
+
+    def test_repeated_load_does_not_duplicate(self) -> None:
+        client = self._client()
+        self._import(client)
+        result = self._import(client)
+
+        self.assertEqual(len(_task_events(self.events_path)), 1)
+        self.assertEqual(result.events_recorded, 0)
+        self.assertEqual(result.events_duplicates, 1)
+
+    def test_header_without_admin_writes_no_events(self) -> None:
+        summary = _task_summary_rows()
+        summary[3] = ["Администратор", "—"]
+
+        result = self._import(self._client(summary=summary))
+
+        self.assertEqual(_task_events(self.events_path), [])
+        self.assertFalse(result.imported)
+        self.assertIn("администратор", result.note)
+        self.assertEqual(len(self.logs), 1)
+        self.assertIn("События не записаны", self.logs[0])
+        self.assertNotIn("79160000011", self.logs[0])
+
+    def test_header_without_date_writes_no_events(self) -> None:
+        summary = [row for row in _task_summary_rows() if row[0] != "Дата работы"]
+
+        result = self._import(self._client(summary=summary))
+
+        self.assertEqual(_task_events(self.events_path), [])
+        self.assertIn("дата работы", result.note)
+
+    def test_header_without_release_writes_no_events(self) -> None:
+        summary = [row for row in _task_summary_rows() if row[0] != "Выпуск"]
+
+        result = self._import(self._client(summary=summary))
+
+        self.assertEqual(_task_events(self.events_path), [])
+        self.assertIn("выпуск", result.note)
+
+    def test_no_marks_writes_no_events(self) -> None:
+        result = self._import(
+            self._client(calls=_task_call_rows({"79160000011": {}}))
+        )
+
+        self.assertEqual(_task_events(self.events_path), [])
+        self.assertFalse(result.imported)
+        self.assertEqual(result.rows_with_marks, 0)
+        self.assertTrue(any("строк с отметкой" in line for line in self.logs))
+
+    def test_dry_run_writes_nothing(self) -> None:
+        result = self._import(self._client(), dry_run=True)
+
+        self.assertEqual(_task_events(self.events_path), [])
+        self.assertFalse(result.imported)
+        self.assertIn("пробный запуск", result.note)
 
 
 if __name__ == "__main__":

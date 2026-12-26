@@ -44,6 +44,13 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from dashboard.admin_task_import import (
+    AdminTaskImportError,
+    ImportOutcome,
+    ReportImport,
+    import_report,
+    report_from_sheet_rows,
+)
 from dashboard.contact_log import ContactLogError, ContactLogStore
 from dashboard.daily_report import (
     CALL_ADMIN_COLUMNS,
@@ -2092,6 +2099,180 @@ def read_call_sheet_marks(
         rows_read=len(rows),
         marks_read=len(marks),
         marks_stored=stored,
+    )
+
+
+@dataclass(frozen=True)
+class SheetReportImport:
+    """Итог загрузки отметок из таблицы тем же импортом, что XLSX."""
+
+    company_id: str
+    sheet_summary: str
+    work_date: date | None
+    admin_name: str
+    release_id: str
+    rows_with_marks: int = 0
+    events_recorded: int = 0
+    events_duplicates: int = 0
+    events_unchanged: int = 0
+    events_legacy_skipped: int = 0
+    imported: bool = False
+    note: str = ""
+
+    @property
+    def summary_text(self) -> str:
+        return (
+            f"филиал {self.company_id or '—'}: строк с отметкой "
+            f"{self.rows_with_marks}, событий записано {self.events_recorded}, "
+            f"повторов {self.events_duplicates}, без изменений "
+            f"{self.events_unchanged}, пропущено прошлым импортом "
+            f"{self.events_legacy_skipped}"
+            + (f"; {self.note}" if self.note else "")
+        )
+
+
+def read_report_from_sheets(
+    client: Any,
+    *,
+    company_id: str,
+    sheet_summary: str = SUMMARY_SHEET,
+    sheet_calls: str = CALL_SHEET,
+    timezone_name: str | None = None,
+) -> ReportImport:
+    """Прочитать шапку «Сводки» и лист «Кого позвать» как XLSX-отчёт.
+
+    Структура — та же `ReportImport`, что у `admin_task_import.read_report`:
+    разбор строк общий (`report_from_sheet_rows`), поэтому отметки из Google
+    Таблицы идут в базу тем же импортом, что и из XLSX. Дата работы,
+    администратор и выпуск читаются из шапки «Сводки»: дата — только
+    ДД.ММ.ГГГГ, администратор — как написано, `release_id` — до первого « · ».
+    Колонка «Канал» не читается: она остаётся только в листе.
+    """
+    company = str(company_id or "").strip()
+    if not (company.isascii() and company.isdigit()):
+        raise DailyReportSheetsError(
+            "не удалось определить филиал: отметки из таблицы не читаются."
+        )
+    summary_name = str(sheet_summary or "").strip() or SUMMARY_SHEET
+    calls_name = str(sheet_calls or "").strip() or CALL_SHEET
+    if summary_name == calls_name:
+        raise DailyReportSheetsError(
+            "Листы «Сводка» и «Кого позвать» должны иметь разные названия."
+        )
+    summary_rows = _read_sheet(client, summary_name)
+    call_rows = _read_sheet(client, calls_name)
+    try:
+        return report_from_sheet_rows(
+            call_rows,
+            summary_rows=summary_rows,
+            company_id=company,
+            source=f"Google Таблица: лист «{calls_name}»",
+            timezone_name=timezone_name,
+        )
+    except AdminTaskImportError as exc:
+        raise DailyReportSheetsError(f"лист «{calls_name}»: {exc}") from exc
+
+
+def import_report_from_sheets(
+    client: Any,
+    *,
+    company_id: str,
+    sheet_summary: str = SUMMARY_SHEET,
+    sheet_calls: str = CALL_SHEET,
+    status_path: Path | str | None = None,
+    contact_log_path: Path | str | None = None,
+    timezone_name: str | None = None,
+    now: datetime | None = None,
+    dry_run: bool = False,
+    log: Callable[[str], None] | None = None,
+) -> SheetReportImport:
+    """Отметки из Google Таблицы → база тем же импортом, что XLSX.
+
+    Читает шапку «Сводки» (дата работы, администратор, выпуск) и лист «Кого
+    позвать», затем вызывает существующий `admin_task_import.import_report`:
+    связка «администратор + дата + клиент» не дублируется. Без даты,
+    администратора или выпуска в шапке события не пишутся, а в лог уходит
+    одно сообщение без телефонов и имён клиентов. Повторная загрузка тех же
+    отметок дублей не создаёт (UNIQUE по выпуску и `mark_key`).
+    """
+    company = str(company_id or "").strip()
+    summary_name = str(sheet_summary or "").strip() or SUMMARY_SHEET
+    calls_name = str(sheet_calls or "").strip() or CALL_SHEET
+
+    def emit(text: str) -> None:
+        if log is not None:
+            log(f"[{company or 'филиал'}] Google Таблицы: {text}")
+
+    imported = read_report_from_sheets(
+        client,
+        company_id=company,
+        sheet_summary=summary_name,
+        sheet_calls=calls_name,
+        timezone_name=timezone_name,
+    )
+    rows_with_marks = len(imported.applicable)
+    missing = [
+        name
+        for name, value in (
+            ("дата работы", imported.work_date),
+            ("администратор", imported.admin_name),
+            ("выпуск", imported.release_id),
+        )
+        if not value
+    ]
+    base = dict(
+        company_id=imported.company_id,
+        sheet_summary=summary_name,
+        work_date=imported.work_date,
+        admin_name=imported.admin_name,
+        release_id=imported.release_id,
+        rows_with_marks=rows_with_marks,
+    )
+    if missing:
+        emit(
+            f"отметки не загружены: в шапке «{summary_name}» нет "
+            + ", ".join(missing)
+            + ". События не записаны."
+        )
+        return SheetReportImport(
+            **base, note="шапка без данных: " + ", ".join(missing)
+        )
+    if not rows_with_marks:
+        emit(
+            f"строк с отметкой в листе «{calls_name}» нет: события не записаны."
+        )
+        return SheetReportImport(**base, note="строк с отметкой нет")
+    try:
+        outcome: ImportOutcome = import_report(
+            imported,
+            status_path=Path(status_path) if status_path is not None else None,
+            contact_log_path=(
+                Path(contact_log_path) if contact_log_path is not None else None
+            ),
+            now=now,
+            dry_run=dry_run,
+        )
+    except AdminTaskImportError as exc:
+        raise DailyReportSheetsError(
+            f"отметки листа «{calls_name}» не применены: {exc}"
+        ) from exc
+    for warning in outcome.warnings:
+        emit(warning)
+    emit(
+        f"отметки из шапки: строк с отметкой {rows_with_marks}, событий "
+        f"записано {outcome.events_recorded}, повторов "
+        f"{outcome.events_duplicates}, без изменений "
+        f"{outcome.events_unchanged}, пропущено прошлым импортом "
+        f"{outcome.events_legacy_skipped}."
+    )
+    return SheetReportImport(
+        **base,
+        events_recorded=outcome.events_recorded,
+        events_duplicates=outcome.events_duplicates,
+        events_unchanged=outcome.events_unchanged,
+        events_legacy_skipped=outcome.events_legacy_skipped,
+        imported=not dry_run,
+        note="пробный запуск, в базу не записано" if dry_run else "",
     )
 
 

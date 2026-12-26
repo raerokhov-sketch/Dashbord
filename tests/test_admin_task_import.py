@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
@@ -14,6 +15,7 @@ from dashboard.admin_task_import import (
     import_report,
     read_report,
     report_date_from_name,
+    report_from_sheet_rows,
 )
 from dashboard.admin_task_status import (
     CONTACT_CALL,
@@ -25,7 +27,7 @@ from dashboard.admin_task_status import (
     update_status,
 )
 from dashboard.daily_report import call_sheet_header
-from dashboard.daily_report_xlsx import CALL_SHEET
+from dashboard.daily_report_xlsx import CALL_SHEET, SUMMARY_SHEET
 from dashboard.invite_marks import mark_key
 from contact_store_fixture import ensure_test_path, forbid_production_store
 
@@ -437,6 +439,283 @@ class ReportContactTests(unittest.TestCase):
 
         self.assertEqual(contacts.get((self.CLIENT, CATEGORY)), date(2026, 12, 3))
         self.assertTrue(warnings)
+
+
+# --- шапка «Сводки»: администратор и дата работы в событиях -----------------
+
+BRANCH = "183947"
+REPORT_DAY = date(2026, 12, 26)
+REPORT_ADMIN = "Ерохов Н.Р."
+REPORT_RELEASE = "DR-183947-20261226-01"
+REPORT_TASK = "daily-report-183947-20261226"
+WINDOW_BRANCH = "2026-12-26T10:00:00+03:00"
+
+
+def summary_header(
+    *,
+    date_text: str = "26.12.2026 (суббота)",
+    admin: str = REPORT_ADMIN,
+    release: str = REPORT_RELEASE,
+    branch: str = BRANCH,
+) -> list[list[str]]:
+    """Шапка «Сводки» как в реальном примере филиала 183947."""
+    day = release.split("-")[2]
+    return [
+        ["Ежедневный рабочий отчёт"],
+        ["Дата работы", date_text],
+        ["Салон", f"Точка красоты (филиал {branch})"],
+        ["Администратор", admin],
+        [
+            "Выпуск",
+            f"{release} · задача daily-report-{branch}-{day} · сформирован "
+            f"{date_text.split()[0]} 09:14 (Europe/Moscow)",
+        ],
+    ]
+
+
+def branch_key(client: str, *, company: str = BRANCH) -> str:
+    return mark_key("11", WINDOW_BRANCH, client, CATEGORY, company_id=company)
+
+
+def call_rows(
+    rows: list[dict],
+    *,
+    release: str = REPORT_RELEASE,
+    task: str = REPORT_TASK,
+    company: str = BRANCH,
+) -> list[list[str]]:
+    """Строки листа «Кого позвать»: заголовки и данные, как в отчёте."""
+    header = list(call_sheet_header())
+    table: list[list[str]] = [header]
+    for row in rows:
+        client = row.get("client", "79160000011")
+        values = {
+            "Клиент": "Иван",
+            "Телефон": client,
+            "Мастер": "Анна",
+            "Категория": CATEGORY,
+            "release_id": release,
+            "task_id": task,
+            "mark_key": row.get("key") or branch_key(client, company=company),
+            "company_id": company,
+            "Как связались": row.get("contact", ""),
+            "Следующее действие": row.get("action", ""),
+            "Когда перезвонить": row.get("remind", ""),
+            "Комментарий": row.get("comment", ""),
+        }
+        table.append([values.get(name, "") for name in header])
+    return table
+
+
+def write_report_with_header(
+    path: Path,
+    rows: list[dict],
+    *,
+    header: list[list[str]] | None = None,
+    release: str = REPORT_RELEASE,
+    task: str = REPORT_TASK,
+    company: str = BRANCH,
+) -> Path:
+    """Файл отчёта с шапкой «Сводки» и листом «Кого позвать»."""
+    workbook = Workbook()
+    summary = workbook.active
+    summary.title = SUMMARY_SHEET
+    for row in summary_header() if header is None else header:
+        summary.append(list(row))
+    calls = workbook.create_sheet(CALL_SHEET)
+    for row in call_rows(rows, release=release, task=task, company=company):
+        calls.append(row)
+    workbook.save(path)
+    return path
+
+
+def read_events(path: Path) -> list[dict]:
+    """События контактов из временной базы: без служебных полей времени."""
+    connection = sqlite3.connect(path)
+    try:
+        connection.row_factory = sqlite3.Row
+        found = connection.execute(
+            "SELECT company_id, client_key, contacted_at, kind, channel,"
+            " admin_name, release_id, comment FROM contact_events"
+            " ORDER BY client_key, kind"
+        ).fetchall()
+    finally:
+        connection.close()
+    return [dict(row) for row in found]
+
+
+class SummaryHeaderTests(unittest.TestCase):
+    """Администратор и дата работы из шапки «Сводки» идут в `contact_events`."""
+
+    def setUp(self) -> None:
+        self._temporary_directory = tempfile.TemporaryDirectory()
+        root = Path(self._temporary_directory.name)
+        self.path = root / "report.xlsx"
+        self.status_path = root / "admin_task_status.json"
+        self.contact_log = ensure_test_path(root / "contact_events.sqlite3")
+        self.enterContext(forbid_production_store())
+
+    def tearDown(self) -> None:
+        self._temporary_directory.cleanup()
+
+    def test_header_gives_admin_and_report_date_to_events(self) -> None:
+        write_report_with_header(
+            self.path,
+            [
+                {"client": "79160000011", "contact": "WhatsApp"},
+                {"client": "79160000012"},
+            ],
+        )
+
+        outcome = import_report(
+            self.path,
+            company_id=BRANCH,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+
+        events = read_events(self.contact_log)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["admin_name"], REPORT_ADMIN)
+        self.assertEqual(events[0]["contacted_at"], "2026-12-26")
+        self.assertEqual(events[0]["release_id"], REPORT_RELEASE)
+        self.assertEqual(events[0]["channel"], "whatsapp")
+        self.assertEqual(events[0]["client_key"], "79160000011")
+        self.assertEqual(outcome.events_recorded, 1)
+
+    def test_header_is_read_into_report(self) -> None:
+        write_report_with_header(
+            self.path, [{"client": "79160000011", "contact": "WhatsApp"}]
+        )
+
+        imported = read_report(self.path, company_id=BRANCH)
+
+        self.assertEqual(imported.work_date, REPORT_DAY)
+        self.assertEqual(imported.admin_name, REPORT_ADMIN)
+        self.assertEqual(imported.release_id, REPORT_RELEASE)
+        self.assertEqual(imported.task_id, REPORT_TASK)
+
+    def test_without_summary_sheet_the_window_date_stays(self) -> None:
+        write_report(
+            self.path, [{"client": "79160000001", "contact": "WhatsApp"}]
+        )
+
+        import_report(
+            self.path,
+            company_id=COMPANY,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+
+        events = read_events(self.contact_log)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["contacted_at"], "2026-11-22")
+        self.assertEqual(events[0]["admin_name"], "")
+
+    def test_repeated_import_does_not_duplicate(self) -> None:
+        write_report_with_header(
+            self.path, [{"client": "79160000011", "contact": "WhatsApp"}]
+        )
+
+        first = import_report(
+            self.path,
+            company_id=BRANCH,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+        second = import_report(
+            self.path,
+            company_id=BRANCH,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+
+        self.assertEqual(len(read_events(self.contact_log)), 1)
+        self.assertEqual(first.events_recorded, 1)
+        self.assertEqual(second.events_recorded, 0)
+        self.assertEqual(second.events_duplicates, 1)
+
+    def test_event_of_old_import_with_window_date_is_not_duplicated(self) -> None:
+        # Прошлый импорт записал событие датой окна и без администратора:
+        # та же загрузка с шапкой не создаёт второе событие.
+        write_report(
+            self.path, [{"client": "79160000001", "contact": "WhatsApp"}]
+        )
+        import_report(
+            self.path,
+            company_id=COMPANY,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+        header = summary_header(
+            date_text="21.11.2026 (суббота)", release=RELEASE, branch=COMPANY
+        )
+        write_report_with_header(
+            self.path,
+            [{"client": "79160000001", "contact": "WhatsApp"}],
+            header=header,
+            release=RELEASE,
+            task=TASK,
+            company=COMPANY,
+        )
+
+        outcome = import_report(
+            self.path,
+            company_id=COMPANY,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+
+        events = read_events(self.contact_log)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["contacted_at"], "2026-11-22")
+        self.assertEqual(events[0]["admin_name"], REPORT_ADMIN)
+        self.assertEqual(outcome.events_recorded, 0)
+        self.assertEqual(outcome.events_legacy_skipped, 1)
+
+    def test_sheets_and_xlsx_give_same_events(self) -> None:
+        rows = [
+            {
+                "client": "79160000011",
+                "contact": "WhatsApp",
+                "comment": "перезвонить утром",
+            },
+            {"client": "79160000012", "action": "Не беспокоить"},
+        ]
+        write_report_with_header(self.path, rows)
+        import_report(
+            self.path,
+            company_id=BRANCH,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+        from_xlsx = read_events(self.contact_log)
+
+        imported = report_from_sheet_rows(
+            call_rows(rows),
+            summary_rows=summary_header(),
+            company_id=BRANCH,
+        )
+        second_dir = Path(self._temporary_directory.name) / "sheets"
+        second_dir.mkdir()
+        sheets_log = ensure_test_path(second_dir / "contact_events.sqlite3")
+        import_report(
+            imported,
+            company_id=BRANCH,
+            status_path=second_dir / "admin_task_status.json",
+            now=NOW,
+            contact_log_path=sheets_log,
+        )
+
+        self.assertEqual(len(from_xlsx), 2)
+        self.assertEqual(read_events(sheets_log), from_xlsx)
 
 
 if __name__ == "__main__":

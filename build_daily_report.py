@@ -72,6 +72,7 @@ from dashboard.daily_report_sheets import (  # noqa: E402
     SUMMARY_SHEET,
     DailyReportSheetsError,
     build_sheets_client,
+    import_report_from_sheets,
     load_sheet_settings,
     read_call_sheet_marks,
     rewrite_call_sheet,
@@ -860,6 +861,34 @@ def build_report_for_company(
         except Exception as exc:  # noqa: BLE001 - Google API
             raise BranchReportError(
                 f"{STAGE_FILES}: лист «Кого позвать» не прочитан: {exc}. "
+                "Google Таблица не изменена."
+            ) from exc
+        # Отметки с администратором и датой из шапки «Сводки» — тем же
+        # импортом, что XLSX. Читается ДО перезаписи листов: rewrite_call_sheet
+        # и rewrite_summary_sheet идут позже, иначе шапка прошлого выпуска
+        # потерялась бы вместе с датой и администратором.
+        cycle_marks_path = getattr(cycle_marks_store, "path", None)
+        cycle_status_path = (
+            Path(cycle_marks_path).parent
+            / f"admin_task_status_{company_id}.json"
+            if cycle_marks_path is not None
+            else None
+        )
+        try:
+            import_report_from_sheets(
+                cycle_client,
+                company_id=company_id,
+                sheet_summary=cycle_sheet_summary,
+                sheet_calls=cycle_sheet_calls,
+                status_path=cycle_status_path,
+                contact_log_path=cycle_marks_path,
+                now=now,
+                dry_run=dry_run,
+                log=lambda text: print(text),
+            )
+        except DailyReportSheetsError as exc:
+            raise BranchReportError(
+                f"отметки с администратором и датой не загружены: {exc}. "
                 "Google Таблица не изменена."
             ) from exc
 

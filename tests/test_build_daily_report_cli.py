@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -32,6 +33,7 @@ from dashboard.daily_report_sheets import (  # noqa: E402
     write_report_to_sheets,
 )
 from dashboard.daily_report_xlsx import CALL_SHEET, SUMMARY_SHEET  # noqa: E402
+from dashboard.invite_marks import mark_key  # noqa: E402
 from dashboard.sheets.client import GoogleSheetsClient  # noqa: E402
 from dashboard.who_to_invite import WhoToInvite  # noqa: E402
 
@@ -1250,6 +1252,74 @@ class DailyCycleGoogleWriteTests(unittest.TestCase):
                 list(call_sheet_header()),
             )
             self.assertEqual(client.sheets[SUMMARY_SHEET], [])
+
+
+    def test_marks_with_admin_and_date_are_loaded_before_rewrite(self) -> None:
+        """Шапка прошлого выпуска читается до перезаписи листов."""
+        with tempfile.TemporaryDirectory() as directory:
+            headers = list(call_sheet_header())
+            key = mark_key(
+                "11",
+                "2026-11-18T10:00:00+03:00",
+                "79001112233",
+                "Парикмахерский зал",
+                company_id="78021",
+            )
+            data = [""] * len(headers)
+            for name, value in {
+                "mark_key": key,
+                "client_key": "79001112233",
+                "company_id": "78021",
+                "Клиент": "Анна",
+                "Телефон": "79001112233",
+                "Как связались": "WhatsApp",
+            }.items():
+                data[headers.index(name)] = value
+            sheets = dict(_cycle_sheet())
+            sheets[CALL_SHEET] = [*sheets[CALL_SHEET][:8], headers, data]
+            sheets[SUMMARY_SHEET] = [
+                ["Ежедневный рабочий отчёт"],
+                ["Дата работы", "18.11.2026 (среда)"],
+                ["Филиал", "Точка красоты (филиал 78021)"],
+                ["Администратор", "Иванова Мария"],
+                [
+                    "Выпуск",
+                    "DR-78021-20261117-01 · задача daily-report-78021-20261117 · "
+                    "сформирован 17.11.2026 09:00 (Europe/Moscow)",
+                ],
+            ]
+            client = _CycleSheetsClient(sheets)
+
+            self._run_cycle(directory, dry_run=False, client=client)
+
+            # Листы уже перезаписаны новым выпуском: строки «Выпуск» в шапке
+            # больше нет, значит отметки прочитаны до перезаписи.
+            self.assertTrue(client.writes)
+            self.assertFalse(
+                any(
+                    row and row[0] == "Выпуск"
+                    for row in client.sheets[SUMMARY_SHEET]
+                )
+            )
+            connection = sqlite3.connect(
+                Path(directory) / "contact_log.sqlite3"
+            )
+            try:
+                connection.row_factory = sqlite3.Row
+                events = [
+                    dict(row)
+                    for row in connection.execute(
+                        "SELECT client_key, contacted_at, channel, admin_name,"
+                        " release_id FROM contact_events"
+                    ).fetchall()
+                ]
+            finally:
+                connection.close()
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["contacted_at"], "2026-11-18")
+            self.assertEqual(events[0]["admin_name"], "Иванова Мария")
+            self.assertEqual(events[0]["release_id"], "DR-78021-20261117-01")
+            self.assertEqual(events[0]["channel"], "whatsapp")
 
 
 if __name__ == "__main__":

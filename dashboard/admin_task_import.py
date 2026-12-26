@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable
+from typing import Any, BinaryIO, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from openpyxl import load_workbook
@@ -92,6 +92,26 @@ RELEASE_PATTERN = re.compile(r"DR-(\d+)-")
 TASK_PATTERN = re.compile(r"daily-report-(\d+)-")
 BRANCH_PATTERN = re.compile(r"филиал\s*(\d+)", re.IGNORECASE)
 TIMEZONE_PATTERN = re.compile(r"\(([A-Za-z_]+/[A-Za-z_]+)\)")
+
+# Шапка «Сводки»: подпись в ячейке, значение — в соседней справа. XLSX пишет
+# «Салон» и «Выпуск» одной строкой, Google Таблица — «Филиал», «release_id»,
+# «task_id», «Сформирован»; читаются оба вида.
+SUMMARY_LABELS: tuple[str, ...] = (
+    "Дата работы",
+    "Администратор",
+    "Салон",
+    "Филиал",
+    "Выпуск",
+    "release_id",
+    "task_id",
+    "Сформирован",
+)
+SUMMARY_HEADER_ROWS = 12
+# Дата работы: только ДД.ММ.ГГГГ, слово в скобках («суббота») не читается.
+SUMMARY_DATE_FORMAT = "%d.%m.%Y"
+_SUMMARY_TASK_RE = re.compile(r"задача\s+([^\s·]+)")
+# Заглушка вместо значения: «—» не имя администратора.
+SUMMARY_EMPTY_VALUES: tuple[str, ...] = ("—", "-")
 
 DO_NOT_DISTURB_ACTION = "не беспокоить"
 OTHER_ACTIONS: tuple[str, ...] = (
@@ -186,6 +206,10 @@ class ReportImport:
     rows: tuple[ImportedRow, ...] = ()
     skipped: int = 0
     warnings: tuple[str, ...] = ()
+    # Шапка «Сводки»: дата работы и ответственный администратор. Пустые
+    # значения — «в шапке этого нет»: импорт такие события не пишет.
+    work_date: date | None = None
+    admin_name: str = ""
 
     @property
     def applicable(self) -> tuple[ImportedRow, ...]:
@@ -208,6 +232,12 @@ class ImportOutcome:
     skipped: int
     warnings: tuple[str, ...] = ()
     status_path: str = ""
+    # Итог записи в `contact_events`: что записано, что было повтором, что
+    # осталось без изменений и что пропущено из-за события прошлого импорта.
+    events_recorded: int = 0
+    events_duplicates: int = 0
+    events_unchanged: int = 0
+    events_legacy_skipped: int = 0
 
     @property
     def summary_text(self) -> str:
@@ -430,6 +460,73 @@ def _undetermined_message(detection: CompanyDetection) -> str:
     return f"Не удалось определить филиал по файлу. Найденные значения: {values}."
 
 
+def _summary_header_values(values_rows: Iterable[Any]) -> dict[str, str]:
+    """Значения шапки «Сводки»: подпись → значение в соседней ячейке.
+
+    Читаются только первые `SUMMARY_HEADER_ROWS` строк: в них шапка и в XLSX,
+    и в Google Таблице. Одна и та же подпись не подменяется более поздней
+    строкой того же листа.
+    """
+    labels: dict[str, str] = {}
+    for index, values in enumerate(values_rows):
+        if index >= SUMMARY_HEADER_ROWS:
+            break
+        cells = list(values)
+        for position, value in enumerate(cells):
+            text = _text(value)
+            if text in SUMMARY_LABELS and text not in labels:
+                labels[text] = (
+                    _text(cells[position + 1])
+                    if position + 1 < len(cells)
+                    else ""
+                )
+    return labels
+
+
+def _summary_work_date(values: Mapping[str, str]) -> date | None:
+    """Дата работы из шапки: только ДД.ММ.ГГГГ, остальное не угадывается."""
+    text = _text(values.get("Дата работы"))
+    head = text.split()[0] if text else ""
+    if not head:
+        return None
+    try:
+        return datetime.strptime(head, SUMMARY_DATE_FORMAT).date()
+    except ValueError:
+        return None
+
+
+def _summary_admin_name(values: Mapping[str, str]) -> str:
+    """Администратор из шапки как написано; заглушка «—» считается пустой."""
+    text = _text(values.get("Администратор"))
+    return "" if text in SUMMARY_EMPTY_VALUES else text
+
+
+def _summary_release_id(values: Mapping[str, str]) -> str:
+    """`release_id` из шапки: отдельное поле или начало строки «Выпуск»."""
+    direct = _text(values.get("release_id"))
+    if direct:
+        return direct
+    return _text(values.get("Выпуск")).split("·")[0].strip()
+
+
+def _summary_task_id(values: Mapping[str, str]) -> str:
+    """`task_id` из шапки: отдельное поле или «задача …» в строке «Выпуск»."""
+    direct = _text(values.get("task_id"))
+    if direct:
+        return direct
+    match = _SUMMARY_TASK_RE.search(_text(values.get("Выпуск")))
+    return match.group(1) if match else ""
+
+
+def _summary_timezone(values: Mapping[str, str]) -> str:
+    """Часовой пояс филиала из шапки: «(Europe/Moscow)»."""
+    for name in ("Сформирован", "Выпуск"):
+        match = TIMEZONE_PATTERN.search(_text(values.get(name)))
+        if match:
+            return match.group(1)
+    return ""
+
+
 def detect_report_company(
     source: Path | str | bytes | BinaryIO,
     *,
@@ -537,11 +634,148 @@ def detect_report_company(
     )
 
 
+def _collect_report_rows(
+    values_rows: Iterable[Any],
+    *,
+    company: str,
+    branch_tz: ZoneInfo,
+    warnings: list[str],
+) -> tuple[list[ImportedRow], list[str], list[str], int, int]:
+    """Разобрать строки листа «Кого позвать»: общий шаг XLSX и Google Таблиц.
+
+    Строка заголовков ищется по обязательным столбцам (`REQUIRED_COLUMNS`),
+    поэтому читается та же раскладка, что у отчёта. Возвращает строки
+    филиала, встреченные `release_id` и `task_id`, число пропущенных строк и
+    число строк с ключом.
+    """
+    rows: list[ImportedRow] = []
+    release_ids: list[str] = []
+    task_ids: list[str] = []
+    columns: dict[str, int] | None = None
+    skipped = 0
+    total_keyed = 0
+    for row_no, values in enumerate(values_rows, start=1):
+        if columns is None:
+            candidate = _columns_of(values)
+            if candidate is not None and all(
+                name in candidate for name in REQUIRED_COLUMNS
+            ):
+                columns = candidate
+            continue
+        row = _row_values(values, columns)
+        release = _text(row.get(RELEASE_COLUMN))
+        task = _text(row.get(TASK_COLUMN))
+        if release:
+            release_ids.append(release)
+        if task:
+            task_ids.append(task)
+        key = _text(row.get(KEY_COLUMN))
+        if not key:
+            if any(
+                _text(row.get(name))
+                for name in (
+                    CONTACT_COLUMN,
+                    ACTION_COLUMN,
+                    REMIND_COLUMN,
+                    COMMENT_COLUMN,
+                )
+            ):
+                warnings.append(
+                    f"Строка {row_no}: пустой mark_key — пропущена."
+                )
+                skipped += 1
+            continue
+        parsed = parse_key(key)
+        row_company = _text(row.get(COMPANY_COLUMN)) or (
+            parsed.company_id if parsed is not None else ""
+        )
+        if (
+            parsed is None
+            or parsed.is_legacy
+            or row_company != parsed.company_id
+        ):
+            warnings.append(
+                f"Строка {row_no}: некорректный mark_key — пропущена."
+            )
+            skipped += 1
+            continue
+        total_keyed += 1
+        if row_company != company:
+            skipped += 1
+            continue
+        rows.append(
+            _row_from_values(
+                row_no, row, branch_tz=branch_tz, warnings=warnings
+            )
+        )
+    if columns is None:
+        raise AdminTaskImportError(
+            "Не найдена строка заголовков листа «Кого позвать»: нужны "
+            "колонки " + ", ".join(REQUIRED_COLUMNS) + "."
+        )
+    return rows, release_ids, task_ids, skipped, total_keyed
+
+
+def report_from_sheet_rows(
+    rows: Sequence[Any],
+    *,
+    summary_rows: Sequence[Any] = (),
+    company_id: str = "",
+    source: str = "",
+    timezone_name: str | None = None,
+) -> ReportImport:
+    """Собрать `ReportImport` из значений листов Google Таблицы.
+
+    Разбор строк тот же, что у XLSX (`read_report`): `mark_key`, «Как
+    связались», «Следующее действие», «Когда перезвонить», «Комментарий».
+    Дата работы, администратор и выпуск читаются только из шапки «Сводки»:
+    без них поля остаются пустыми, и вызывающий код такие события не пишет.
+    Колонка «Канал» не читается: она хранится только в листе.
+    """
+    company = _text(company_id)
+    if not (company.isascii() and company.isdigit()):
+        raise AdminTaskImportError(
+            f"Некорректный company_id: {company or '—'}. Ожидается числовой ID."
+        )
+    summary = _summary_header_values(summary_rows)
+    branch_tz = _branch_zone(
+        timezone_name or _summary_timezone(summary) or DEFAULT_TIMEZONE
+    )
+    warnings: list[str] = []
+    collected: list[ImportedRow] = []
+    release_ids: list[str] = []
+    task_ids: list[str] = []
+    skipped = 0
+    if any(_text(value) for row in rows for value in row):
+        collected, release_ids, task_ids, skipped, _ = _collect_report_rows(
+            rows, company=company, branch_tz=branch_tz, warnings=warnings
+        )
+    if len(set(release_ids)) > 1:
+        warnings.append(
+            "В листе несколько выпусков (release_id): строки применены все, "
+            "проверьте, что это один отчёт."
+        )
+    return ReportImport(
+        source=source or "Google Таблица",
+        # Выпуск — только из шапки «Сводки»: по нему импорт отличает прошлую
+        # загрузку от текущей. Без выпуска в шапке события не пишутся.
+        release_id=_summary_release_id(summary),
+        task_id=_summary_task_id(summary) or _unique_value(task_ids),
+        company_id=company,
+        rows=tuple(collected),
+        skipped=skipped,
+        warnings=tuple(warnings),
+        work_date=_summary_work_date(summary),
+        admin_name=_summary_admin_name(summary),
+    )
+
+
 def read_report(
     source: Path | str | bytes | BinaryIO,
     *,
     company_id: str | None = None,
     sheet_name: str = CALL_SHEET,
+    summary_sheet: str = SUMMARY_SHEET,
     timezone_name: str | None = None,
 ) -> ReportImport:
     """Прочитать лист «Кого позвать» и собрать отметки администратора.
@@ -586,87 +820,36 @@ def read_report(
         timezone_name or detection.timezone_name or DEFAULT_TIMEZONE
     )
     workbook = _open_workbook(payload)
-    rows: list[ImportedRow] = []
     warnings: list[str] = []
     if not registry.administrators:
         warnings.append(
             f"У филиала {company} в реестре нет администраторов "
             f"({registry_path})."
         )
-    release_ids: list[str] = []
-    task_ids: list[str] = []
-    skipped = 0
-    total_keyed = 0
-    columns: dict[str, int] | None = None
+    summary: dict[str, str] = {}
     try:
         if sheet_name not in workbook.sheetnames:
             raise AdminTaskImportError(
                 f"В файле нет листа «{sheet_name}»: это не отчёт «Кого позвать»."
             )
-        worksheet = workbook[sheet_name]
-        for row_no, values in enumerate(
-            worksheet.iter_rows(values_only=True), start=1
-        ):
-            if columns is None:
-                candidate = _columns_of(values)
-                if candidate is not None and all(
-                    name in candidate for name in REQUIRED_COLUMNS
-                ):
-                    columns = candidate
-                continue
-            row = _row_values(values, columns)
-            release = _text(row.get(RELEASE_COLUMN))
-            task = _text(row.get(TASK_COLUMN))
-            if release:
-                release_ids.append(release)
-            if task:
-                task_ids.append(task)
-            key = _text(row.get(KEY_COLUMN))
-            if not key:
-                if any(
-                    _text(row.get(name))
-                    for name in (
-                        CONTACT_COLUMN,
-                        ACTION_COLUMN,
-                        REMIND_COLUMN,
-                        COMMENT_COLUMN,
-                    )
-                ):
-                    warnings.append(
-                        f"Строка {row_no}: пустой mark_key — пропущена."
-                    )
-                    skipped += 1
-                continue
-            parsed = parse_key(key)
-            row_company = _text(row.get(COMPANY_COLUMN)) or (
-                parsed.company_id if parsed is not None else ""
+        if summary_sheet in workbook.sheetnames:
+            summary = _summary_header_values(
+                workbook[summary_sheet].iter_rows(values_only=True)
             )
-            if (
-                parsed is None
-                or parsed.is_legacy
-                or row_company != parsed.company_id
-            ):
-                warnings.append(
-                    f"Строка {row_no}: некорректный mark_key — пропущена."
-                )
-                skipped += 1
-                continue
-            total_keyed += 1
-            if row_company != company:
-                skipped += 1
-                continue
-            rows.append(
-                _row_from_values(
-                    row_no, row, branch_tz=branch_tz, warnings=warnings
-                )
-            )
+        (
+            rows,
+            release_ids,
+            task_ids,
+            skipped,
+            total_keyed,
+        ) = _collect_report_rows(
+            workbook[sheet_name].iter_rows(values_only=True),
+            company=company,
+            branch_tz=branch_tz,
+            warnings=warnings,
+        )
     finally:
         workbook.close()
-    if columns is None:
-        raise AdminTaskImportError(
-            "Не найдена строка заголовков листа «Кого позвать»: нужны "
-            "колонки " + ", ".join(REQUIRED_COLUMNS) + "."
-        )
     release_id = _unique_value(release_ids)
     if not release_id:
         raise AdminTaskImportError(
@@ -690,6 +873,8 @@ def read_report(
         rows=tuple(rows),
         skipped=skipped,
         warnings=tuple(warnings),
+        work_date=_summary_work_date(summary),
+        admin_name=_summary_admin_name(summary),
     )
 
 
@@ -710,15 +895,20 @@ def _write_contact_events(
 ) -> ImportedEvents:
     """Записать ответы администратора в `contact_events`.
 
-    Дата контакта — дата окна задачи (`window_start`), а не момент импорта:
-    повторная загрузка того же `release_id` не сдвигает паузу 21 день и не
-    создаёт дублей. «УДАЛИТЬ» в комментарии снимает события этого выпуска.
+    Дата контакта — дата работы из шапки «Сводки», если она прочитана; без неё
+    действует прежнее правило — дата окна задачи (`window_start`). Админ
+    пишется только вместе с датой из шапки: без неё источник имени неизвестен,
+    и поле остаётся пустым. Повторная загрузка того же `release_id` не сдвигает
+    паузу 21 день и не создаёт дублей. «УДАЛИТЬ» в комментарии снимает события
+    этого выпуска за дату.
     """
+    report_day = imported.work_date
+    admin_name = imported.admin_name if report_day is not None else ""
     by_day: dict[date, list[dict[str, Any]]] = {}
     deletions: dict[date, list[str]] = {}
     warnings: list[str] = []
     for row in imported.rows:
-        day = _row_work_date(row)
+        day = report_day or _row_work_date(row)
         if day is None:
             if row.has_changes:
                 warnings.append(
@@ -756,17 +946,24 @@ def _write_contact_events(
         )
     recorded = 0
     duplicates = 0
+    unchanged = 0
+    legacy_skipped = 0
+    admin_filled = 0
     try:
         for day in sorted(by_day):
             result = import_report_rows(
                 by_day[day],
                 work_date=day,
                 release_id=imported.release_id,
+                admin_name=admin_name,
                 path=path,
                 now=now,
             )
             recorded += result.recorded
             duplicates += result.duplicates
+            unchanged += result.unchanged
+            legacy_skipped += result.legacy_skipped
+            admin_filled += result.admin_filled
             warnings.extend(result.warnings)
         for day, keys in sorted(deletions.items()):
             clear_report_events(
@@ -781,7 +978,10 @@ def _write_contact_events(
     return ImportedEvents(
         recorded=recorded,
         duplicates=duplicates,
+        unchanged=unchanged,
         warnings=tuple(warnings),
+        legacy_skipped=legacy_skipped,
+        admin_filled=admin_filled,
     )
 
 
@@ -854,6 +1054,10 @@ def apply_report(
         skipped=imported.skipped,
         warnings=tuple(imported.warnings) + contact.warnings,
         status_path=str(status_path),
+        events_recorded=contact.recorded,
+        events_duplicates=contact.duplicates,
+        events_unchanged=contact.unchanged,
+        events_legacy_skipped=contact.legacy_skipped,
     )
 
 
@@ -957,7 +1161,7 @@ def contacted_pairs_from_reports(
 
 
 def import_report(
-    source: Path | str | bytes | BinaryIO,
+    source: Path | str | bytes | BinaryIO | ReportImport,
     *,
     company_id: str | None = None,
     status_path: Path | None = None,
@@ -973,13 +1177,26 @@ def import_report(
     Филиал берётся из файла; `company_id` — только проверка соответствия.
     Статус хранится отдельно по филиалам (`admin_task_status_<филиал>.json`),
     поэтому обработка одного филиала не затирает статус другого.
+
+    Источник — файл XLSX или уже прочитанный `ReportImport`: так отметки из
+    Google Таблицы (`report_from_sheet_rows`) идут в базу тем же импортом,
+    с той же защитой от дублей и тем же статусом.
     """
-    imported = read_report(
-        source,
-        company_id=company_id,
-        sheet_name=sheet_name,
-        timezone_name=timezone_name,
-    )
+    if isinstance(source, ReportImport):
+        imported = source
+        explicit = str(company_id or "").strip()
+        if explicit and explicit != imported.company_id:
+            raise AdminTaskImportError(
+                f"Отметки прочитаны для филиала {imported.company_id}, "
+                f"а указан {explicit}."
+            )
+    else:
+        imported = read_report(
+            source,
+            company_id=company_id,
+            sheet_name=sheet_name,
+            timezone_name=timezone_name,
+        )
     resolved = _resolve_status_path(
         imported.company_id, status_path=status_path, status_dir=status_dir
     )
@@ -1032,4 +1249,5 @@ __all__ = [
     "import_report",
     "read_report",
     "report_date_from_name",
+    "report_from_sheet_rows",
 ]

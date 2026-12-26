@@ -28,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 from urllib.parse import quote
 
 from dashboard.contact_log import default_contact_log_path
@@ -999,6 +999,10 @@ class ImportedEvents:
     duplicates: int = 0
     unchanged: int = 0
     warnings: tuple[str, ...] = ()
+    # Пропущено как повтор прошлого импорта с другой датой контакта и
+    # дописано администраторов в такие события.
+    legacy_skipped: int = 0
+    admin_filled: int = 0
 
 
 def _action_kind(next_action: Any, do_not_disturb: Any) -> str | None:
@@ -1082,6 +1086,98 @@ def _report_row_events(
     return deduped, key
 
 
+def _skip_legacy_dates(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    path: Path | str | None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Не дублировать события прошлого импорта с другой датой контакта.
+
+    Событие отчёта с тем же филиалом, клиентом, видом и выпуском, но другой
+    датой `contacted_at` — след прежней загрузки (тогда датой была дата окна,
+    а не дата работы). Второе событие не пишется: у найденного заполняется
+    `admin_name`, если он был пуст, иначе строка остаётся как есть.
+    Возвращает «оставленные события, пропущено, дописано администраторов».
+    """
+    releases = sorted(
+        {
+            _text(event.get("release_id"))
+            for event in events
+            if _text(event.get("release_id"))
+        }
+    )
+    prepared = [dict(event) for event in events]
+    if not releases:
+        return prepared, 0, 0
+    target = Path(path) if path is not None else default_store_path()
+    if not target.exists():
+        return prepared, 0, 0
+    target = ensure_schema(target)
+    placeholders = ", ".join("?" for _ in releases)
+    sql = (
+        "SELECT id, company_id, client_key, kind, release_id, admin_name,"
+        f" contacted_at FROM {TABLE} WHERE source = ?"
+        f" AND release_id IN ({placeholders})"
+    )
+    try:
+        with _session(target) as connection:
+            stored = connection.execute(sql, [SOURCE_REPORT, *releases]).fetchall()
+    except sqlite3.Error as exc:
+        raise ContactStoreError(
+            f"Не удалось проверить события прошлого импорта: {exc}"
+        ) from exc
+    known: dict[tuple[str, str, str, str], dict[str, dict[str, Any]]] = {}
+    for row in stored:
+        key = (
+            str(row["company_id"]),
+            str(row["client_key"]),
+            str(row["kind"]),
+            str(row["release_id"]),
+        )
+        known.setdefault(key, {})[str(row["contacted_at"])] = dict(row)
+    kept: list[dict[str, Any]] = []
+    filled: list[tuple[int, str]] = []
+    skipped = 0
+    for event in prepared:
+        key = (
+            _text(event.get("company_id")),
+            _text(event.get("client_key")),
+            _text(event.get("kind")),
+            _text(event.get("release_id")),
+        )
+        dates = known.get(key) or {}
+        if not dates or _text(event.get("contacted_at")) in dates:
+            kept.append(event)
+            continue
+        skipped += 1
+        admin = _text(event.get("admin_name"))
+        if not admin:
+            continue
+        empty = next(
+            (row for row in dates.values() if not _text(row.get("admin_name"))),
+            None,
+        )
+        if empty is not None and int(empty["id"]) not in {
+            row_id for row_id, _name in filled
+        }:
+            filled.append((int(empty["id"]), admin))
+    if filled:
+        try:
+            with _session(target) as connection:
+                for row_id, admin in filled:
+                    connection.execute(
+                        f"UPDATE {TABLE} SET admin_name = ? WHERE id = ?",
+                        [admin, row_id],
+                    )
+                connection.commit()
+        except sqlite3.Error as exc:
+            raise ContactStoreError(
+                "Не удалось дописать администратора в события прошлого "
+                f"импорта: {exc}"
+            ) from exc
+    return kept, skipped, len(filled)
+
+
 def import_report_rows(
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -1133,12 +1229,22 @@ def import_report_rows(
                 "проверьте номер."
             )
         prepared.extend(events)
+    prepared, legacy_skipped, admin_filled = _skip_legacy_dates(
+        prepared, path=path
+    )
+    if legacy_skipped:
+        warnings.append(
+            "Событие прошлого импорта с другой датой контакта: пропущено "
+            f"{legacy_skipped}, администратор дописан в {admin_filled}."
+        )
     recorded, duplicates = record_events(prepared, path=path, now=now)
     return ImportedEvents(
         recorded=recorded,
         duplicates=duplicates,
         unchanged=unchanged,
         warnings=tuple(warnings),
+        legacy_skipped=legacy_skipped,
+        admin_filled=admin_filled,
     )
 
 
