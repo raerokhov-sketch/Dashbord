@@ -44,6 +44,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from dashboard.admin_registry import AdminRegistryError, load_admin_registry
 from dashboard.admin_task_import import (
     AdminTaskImportError,
     ImportOutcome,
@@ -98,6 +99,12 @@ RELEASE_HEADER_LABELS = (
     "task_id",
     "Сформирован",
 )
+
+# Поле «Администратор» в шапке блока: подпись в столбце A, значение — в соседней
+# ячейке (столбец B). В ячейку значения ставится список активных
+# администраторов филиала: выбор администратора живёт в шапке «Сводки».
+SUMMARY_ADMIN_LABEL = "Администратор"
+SUMMARY_ADMIN_VALUE_COLUMN = 1
 
 REVENUE_HEADERS = (
     "День",
@@ -2292,6 +2299,167 @@ class SheetSummaryPlan:
     rows_to_write: int
     columns: int
     dry_run: bool
+    admin_name: str = ""
+    admin_source: str = ""
+
+
+def _header_value(rows: Sequence[Sequence[Any]], label: str) -> str:
+    """Значение поля шапки: подпись в столбце A, значение — в соседней ячейке."""
+    for row in rows:
+        cells = [_cell(value) for value in row]
+        if len(cells) >= 2 and cells[0].strip() == label:
+            return cells[1].strip()
+    return ""
+
+
+def _header_row_index(rows: Sequence[Sequence[Any]], label: str) -> int | None:
+    """Номер строки поля шапки (0-based) — адрес ячейки для проверки данных."""
+    for index, row in enumerate(rows):
+        cells = [_cell(value) for value in row]
+        if cells and cells[0].strip() == label:
+            return index
+    return None
+
+
+def _summary_release_value(rows: Sequence[Sequence[Any]]) -> str:
+    """`release_id` из шапки «Сводки»: отдельное поле или начало «Выпуска»."""
+    direct = _header_value(rows, "release_id")
+    if direct:
+        return direct
+    return _header_value(rows, "Выпуск").split("·")[0].strip()
+
+
+def _active_admin_names(
+    company_id: str, explicit: Sequence[str] | None = None
+) -> tuple[list[str], str]:
+    """Активные администраторы филиала для выпадающего списка в шапке.
+
+    Явный список (`explicit`) используется как есть. Иначе читается реестр
+    `config/users/<филиал>.yaml` — только активные записи. Пустой список
+    означает «список не ставим, значение остаётся из отчёта»: имя не
+    угадывается, а причина уходит в лог одной строкой.
+    """
+    if explicit is not None:
+        names = [str(name).strip() for name in explicit if str(name).strip()]
+        if not names:
+            return [], (
+                "список администраторов пуст: проверка данных в ячейке "
+                "«Администратор» не поставлена"
+            )
+        return names, ""
+    try:
+        registry = load_admin_registry(company_id=company_id)
+    except AdminRegistryError as exc:
+        return [], (
+            f"реестр администраторов не прочитан: {exc} — проверка данных в "
+            "ячейке «Администратор» не поставлена"
+        )
+    names = [item.title.strip() for item in registry.active if item.title.strip()]
+    if not names:
+        return [], (
+            "в реестре администраторов нет активных записей: проверка данных "
+            "в ячейке «Администратор» не поставлена"
+        )
+    return names, ""
+
+
+def _summary_admin_choice(
+    saved_admin: str,
+    saved_release: str,
+    release_id: str,
+    admin_names: Sequence[str],
+    report_admin: str,
+) -> tuple[str, str, str]:
+    """Какое значение поставить в «Администратор» и почему.
+
+    Выбор из шапки сохраняется при повторном запуске того же выпуска, если
+    значение есть в списке активных администраторов. Новый выпуск (другой
+    день или номер) и значение вне списка заменяются администратором из
+    отчёта: чужое имя в шапке не остаётся. Возвращаются значение, источник
+    («выбор» / «отчёт») и причина замены для лога.
+    """
+    if not saved_admin:
+        return report_admin, "отчёт", "в шапке не было администратора"
+    if not admin_names:
+        return report_admin, "отчёт", "список администраторов пуст"
+    if saved_release != release_id:
+        reason = (
+            f"выпуск в шапке {saved_release} ≠ {release_id}"
+            if saved_release
+            else f"в шапке не было release_id (нужен {release_id})"
+        )
+        return report_admin, "отчёт", reason
+    if saved_admin not in admin_names:
+        return report_admin, "отчёт", "значение вне списка активных администраторов"
+    return saved_admin, "выбор", ""
+
+
+def _apply_summary_admin_control(
+    client: Any,
+    sheet: str,
+    row_index: int,
+    admin_names: Sequence[str],
+    *,
+    log: Callable[[str], None] | None = None,
+) -> bool:
+    """Проверка данных в ячейке «Администратор»: список активных администраторов.
+
+    `setDataValidation` с `strict` заменяет правило в той же ячейке, поэтому
+    повторный запуск не копит правила, а чужое значение таблица не принимает.
+    Ошибка Google API не останавливает запись: значения уже записаны, а
+    причина уходит в лог одной строкой.
+    """
+    batch = getattr(client, "batch_update", None)
+    if batch is None:
+        return False
+    meta = _sheet_meta(client).get(sheet)
+    props = sheet_properties(meta) if meta else {}
+    sheet_id = props.get("sheetId")
+    if sheet_id is None:
+        sheet_id = _sheet_ids(client, (sheet,)).get(sheet)
+    if sheet_id is None:
+        if log is not None:
+            log(
+                f"лист «{sheet}»: список администраторов не поставлен — "
+                "не найден sheetId листа"
+            )
+        return False
+    requests = [
+        {
+            "setDataValidation": {
+                "range": {
+                    "sheetId": int(sheet_id),
+                    "startRowIndex": int(row_index),
+                    "endRowIndex": int(row_index) + 1,
+                    "startColumnIndex": SUMMARY_ADMIN_VALUE_COLUMN,
+                    "endColumnIndex": SUMMARY_ADMIN_VALUE_COLUMN + 1,
+                },
+                "rule": {
+                    "condition": {
+                        "type": "ONE_OF_LIST",
+                        "values": [
+                            {"userEnteredValue": name} for name in admin_names
+                        ],
+                    },
+                    "showCustomUi": True,
+                    "strict": True,
+                },
+            }
+        }
+    ]
+    try:
+        batch(requests)
+    except Exception as exc:  # noqa: BLE001 - ошибка Google API
+        if log is not None:
+            log(f"лист «{sheet}»: список администраторов не поставлен — {exc}")
+        return False
+    if log is not None:
+        log(
+            f"лист «{sheet}»: список администраторов в ячейке "
+            f"B{int(row_index) + 1} — значений {len(admin_names)}, "
+            "выбор строгий"
+        )
+    return True
 
 
 def rewrite_summary_sheet(
@@ -2299,6 +2467,7 @@ def rewrite_summary_sheet(
     *,
     client: Any,
     sheet_summary: str = SUMMARY_SHEET,
+    admin_names: Sequence[str] | None = None,
     dry_run: bool = False,
     log: Callable[[str], None] | None = None,
 ) -> SheetSummaryPlan:
@@ -2311,6 +2480,15 @@ def rewrite_summary_sheet(
     очищается целиком и пишется с A1, поэтому повторный запуск не добавляет
     блоки. Отметок и данных клиентов на листе нет.
 
+    «Администратор» в шапке — выбор администратора: в ячейку значения ставится
+    проверка данных (`setDataValidation`, `ONE_OF_LIST` по активным
+    администраторам филиала, выбор строгий). Перед перезаписью значение и
+    `release_id` читаются из шапки: если выпуск тот же и значение есть в
+    списке, выбор сохраняется, иначе ставится администратор из отчёта. Пустой
+    реестр список не получает, значение остаётся из отчёта. `admin_names` —
+    явный список для проверки данных (нужен тестам), по умолчанию реестр
+    `config/users/<филиал>.yaml`.
+
     Под снимком, через пустую строку, пишется служебный блок диаграммы
     (мастер и числовая загрузка), он скрывается; диаграмма «Загрузка мастеров
     за день, %» создаётся заново, прежние диаграммы листа удаляются. Новых
@@ -2321,6 +2499,38 @@ def rewrite_summary_sheet(
     grid = [list(row) for row in _summary_block(report)]
     width = max([1] + [len(row) for row in grid])
     padded = [row + [""] * (width - len(row)) for row in grid]
+
+    def emit(text: str) -> None:
+        if log is not None:
+            log(f"[{report.header.company_id}] Google Таблицы: {text}")
+
+    # Читается ДО очистки: в шапке — выбор администратора прошлого запуска.
+    rows = _read_sheet(client, sheet)
+    admin_choices, names_note = _active_admin_names(
+        report.header.company_id, admin_names
+    )
+    if names_note:
+        emit(names_note)
+    release_id = str(report.header.release_id)
+    chosen, admin_source, reason = _summary_admin_choice(
+        _header_value(rows, SUMMARY_ADMIN_LABEL),
+        _summary_release_value(rows),
+        release_id,
+        admin_choices,
+        report.header.admin_title,
+    )
+    admin_row = _header_row_index(padded, SUMMARY_ADMIN_LABEL)
+    if admin_row is not None:
+        cells = padded[admin_row]
+        while len(cells) <= SUMMARY_ADMIN_VALUE_COLUMN:
+            cells.append("")
+        cells[SUMMARY_ADMIN_VALUE_COLUMN] = chosen
+    emit(
+        f"администратор: {chosen} "
+        f"(из {'выбора' if admin_source == 'выбор' else 'отчёта'})"
+        + (f" — {reason}" if reason else "")
+    )
+
     chart_rows = _summary_chart_rows(report)
     block_start: int | None = None
     payload = list(padded)
@@ -2332,11 +2542,6 @@ def rewrite_summary_sheet(
         for name, value in chart_rows:
             payload.append([name, value] + [""] * (width - 2))
 
-    def emit(text: str) -> None:
-        if log is not None:
-            log(f"[{report.header.company_id}] Google Таблицы: {text}")
-
-    rows = _read_sheet(client, sheet)
     used_rows = len(rows)
     used_width = max([width] + [len(row) for row in rows])
     clear_range = (
@@ -2359,6 +2564,10 @@ def rewrite_summary_sheet(
             answer = client.write_values(sheet, "A1", payload)
             emit(f"update A1 ({len(payload)} строк) -> {_api_answer(answer)}")
         emit(detail)
+        if admin_choices and admin_row is not None:
+            _apply_summary_admin_control(
+                client, sheet, admin_row, admin_choices, log=emit
+            )
         apply_summary_chart(
             client,
             sheet,
@@ -2377,6 +2586,8 @@ def rewrite_summary_sheet(
         rows_to_write=len(payload),
         columns=width,
         dry_run=dry_run,
+        admin_name=chosen,
+        admin_source=admin_source,
     )
 
 

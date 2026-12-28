@@ -61,6 +61,9 @@ COMPANY = "78021"
 DAY = date(2026, 11, 18)
 RELEASE = "DR-78021-20261118-01"
 ADMIN = Administrator(id="adm-01", name="Иванова Мария")
+# Выбор администратора в шапке «Сводки»: второй активный администратор филиала.
+ADMIN_SELECTED = "Михальцова Дарья"
+ADMIN_CHOICES = (ADMIN.name, ADMIN_SELECTED)
 
 
 class FakeSheetsClient:
@@ -1040,6 +1043,146 @@ class SummarySheetCycleTests(TemporaryStoreTestCase):
         self.assertTrue(
             any("строк ×" in text and "столбцов" in text for text in messages)
         )
+
+
+def _summary_client(admin: str, release: str) -> FakeSheetsClient:
+    """«Сводка» прошлого запуска: шапка с выбранным администратором."""
+    rows: list[list[str]] = [[SUMMARY_TITLE]]
+    for label, value in (
+        ("Дата работы", f"{DAY:%d.%m.%Y} (среда)"),
+        ("Филиал", f"филиал {COMPANY}"),
+        ("Администратор", admin),
+        ("release_id", release),
+    ):
+        rows.append([label, value])
+    return FakeSheetsClient({SUMMARY_SHEET: rows})
+
+
+class SummaryAdminChoiceTests(unittest.TestCase):
+    """Выбор администратора в шапке «Сводки»: список и сохранение выбора."""
+
+    def _rule(self, client: FakeSheetsClient) -> dict[str, Any]:
+        rules = [
+            item["setDataValidation"]
+            for item in client.requests
+            if "setDataValidation" in item
+        ]
+        self.assertEqual(len(rules), 1)
+        return rules[0]
+
+    def _admin(self, client: FakeSheetsClient) -> str:
+        return _label_value(client.sheets[SUMMARY_SHEET], "Администратор")
+
+    def test_admin_cell_gets_list_of_active_admins(self) -> None:
+        client = FakeSheetsClient()
+
+        rewrite_summary_sheet(
+            _minimal_report(), client=client, admin_names=ADMIN_CHOICES
+        )
+
+        rule = self._rule(client)
+        grid = client.sheets[SUMMARY_SHEET]
+        index = next(
+            position
+            for position, row in enumerate(grid)
+            if row and row[0] == "Администратор"
+        )
+        self.assertEqual(rule["range"]["startRowIndex"], index)
+        self.assertEqual(rule["range"]["endRowIndex"], index + 1)
+        self.assertEqual(rule["range"]["startColumnIndex"], 1)
+        self.assertEqual(rule["range"]["endColumnIndex"], 2)
+        self.assertEqual(rule["rule"]["condition"]["type"], "ONE_OF_LIST")
+        self.assertEqual(
+            [
+                item["userEnteredValue"]
+                for item in rule["rule"]["condition"]["values"]
+            ],
+            list(ADMIN_CHOICES),
+        )
+        self.assertTrue(rule["rule"]["showCustomUi"])
+        self.assertTrue(rule["rule"]["strict"])
+
+    def test_same_release_keeps_selected_admin(self) -> None:
+        client = _summary_client(ADMIN_SELECTED, RELEASE)
+        messages: list[str] = []
+
+        plan = rewrite_summary_sheet(
+            _minimal_report(),
+            client=client,
+            admin_names=ADMIN_CHOICES,
+            log=messages.append,
+        )
+
+        self.assertEqual(self._admin(client), ADMIN_SELECTED)
+        self.assertEqual(plan.admin_name, ADMIN_SELECTED)
+        self.assertEqual(plan.admin_source, "выбор")
+        self.assertTrue(
+            any(
+                f"администратор: {ADMIN_SELECTED} (из выбора)" in text
+                for text in messages
+            )
+        )
+
+    def test_new_release_resets_admin_to_report(self) -> None:
+        client = _summary_client(ADMIN_SELECTED, "DR-78021-20261117-01")
+        messages: list[str] = []
+
+        plan = rewrite_summary_sheet(
+            _minimal_report(),
+            client=client,
+            admin_names=ADMIN_CHOICES,
+            log=messages.append,
+        )
+
+        self.assertEqual(self._admin(client), ADMIN.name)
+        self.assertEqual(plan.admin_name, ADMIN.name)
+        self.assertEqual(plan.admin_source, "отчёт")
+        self.assertTrue(
+            any("(из отчёта)" in text and "выпуск" in text for text in messages)
+        )
+
+    def test_admin_outside_list_is_replaced_with_reason(self) -> None:
+        client = _summary_client("Кто-то Другой", RELEASE)
+        messages: list[str] = []
+
+        rewrite_summary_sheet(
+            _minimal_report(),
+            client=client,
+            admin_names=ADMIN_CHOICES,
+            log=messages.append,
+        )
+
+        self.assertEqual(self._admin(client), ADMIN.name)
+        self.assertTrue(
+            any("вне списка" in text and "(из отчёта)" in text for text in messages)
+        )
+
+    def test_empty_admin_list_skips_validation(self) -> None:
+        client = FakeSheetsClient()
+        messages: list[str] = []
+
+        rewrite_summary_sheet(
+            _minimal_report(), client=client, admin_names=(), log=messages.append
+        )
+
+        self.assertFalse(
+            [item for item in client.requests if "setDataValidation" in item]
+        )
+        self.assertEqual(self._admin(client), ADMIN.name)
+        self.assertTrue(any("проверка данных" in text for text in messages))
+
+    def test_marks_import_takes_admin_from_chosen_cell(self) -> None:
+        client = _summary_client(ADMIN_SELECTED, RELEASE)
+        rewrite_summary_sheet(
+            _minimal_report(), client=client, admin_names=ADMIN_CHOICES
+        )
+
+        imported = read_report_from_sheets(client, company_id=COMPANY)
+
+        self.assertEqual(imported.admin_name, ADMIN_SELECTED)
+        self.assertEqual(imported.work_date, DAY)
+        self.assertEqual(imported.release_id, RELEASE)
+
 
 
 class SettingsTests(unittest.TestCase):
@@ -2167,6 +2310,16 @@ class SheetReportImportTests(TemporaryStoreTestCase):
         self.assertEqual(result.rows_with_marks, 1)
         self.assertEqual(result.events_recorded, 1)
         self.assertTrue(any("событий записано 1" in line for line in self.logs))
+
+    def test_events_take_admin_from_selected_cell(self) -> None:
+        summary = _task_summary_rows()
+        summary[3] = ["Администратор", ADMIN_SELECTED]
+
+        self._import(self._client(summary=summary))
+
+        events = _task_events(self.events_path)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["admin_name"], ADMIN_SELECTED)
 
     def test_repeated_load_does_not_duplicate(self) -> None:
         client = self._client()
