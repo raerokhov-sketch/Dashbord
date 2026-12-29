@@ -21,6 +21,7 @@ from dashboard.daily_report import (
     CALL_CHANNEL_LINK_COLUMNS,
     CALL_LINK_COLUMNS,
     CALL_OPEN_COLUMN,
+    NO_DATA,
     CallRow,
     DailyReport,
     GanttRow,
@@ -1043,6 +1044,65 @@ class SummarySheetCycleTests(TemporaryStoreTestCase):
         self.assertTrue(
             any("строк ×" in text and "столбцов" in text for text in messages)
         )
+
+
+class SummaryGanttBlockTests(unittest.TestCase):
+    """Блок загрузки на «Сводке»: «нет данных» вместо нуля и прочерка."""
+
+    def _grid(self, gantt: tuple[GanttRow, ...]) -> list[list[str]]:
+        client = FakeSheetsClient()
+        rewrite_summary_sheet(
+            _minimal_report(gantt=gantt),
+            client=client,
+            admin_names=ADMIN_CHOICES,
+        )
+        return client.sheets[SUMMARY_SHEET]
+
+    @staticmethod
+    def _master_row(grid: list[list[str]], name: str) -> list[str]:
+        for row in grid:
+            if row and row[0] == name:
+                return row
+        raise AssertionError(f"Мастер не найден: {name!r}")
+
+    def test_unknown_shift_has_no_data_instead_of_zero(self) -> None:
+        unknown = GanttRow(
+            day=DAY,
+            staff_id="99",
+            staff_name="Борис",
+            cells=(),
+            shift_known=False,
+        )
+
+        row = self._master_row(self._grid((unknown,)), "Борис")
+
+        self.assertEqual(row[2], NO_DATA)
+        # Прочерк читался бы как «окон нет»: у неизвестной смены «нет данных».
+        self.assertEqual(row[3], NO_DATA)
+        self.assertEqual(
+            row[4],
+            f"доступно {NO_DATA}, занято {NO_DATA}, свободно {NO_DATA}",
+        )
+
+    def test_confirmed_full_shift_keeps_zero_free_minutes(self) -> None:
+        busy = GanttRow(
+            day=DAY,
+            staff_id="77",
+            staff_name="Вера",
+            cells=(),
+            free_intervals=(),
+            free_minutes=0.0,
+            available_minutes=600.0,
+            occupied_minutes=600.0,
+            load_percent=100,
+            shift_known=True,
+        )
+
+        row = self._master_row(self._grid((busy,)), "Вера")
+
+        self.assertEqual(row[2], "100%")
+        self.assertEqual(row[3], "—")
+        self.assertEqual(row[4], "доступно 600, занято 600, свободно 0")
 
 
 def _summary_client(admin: str, release: str) -> FakeSheetsClient:

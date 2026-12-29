@@ -64,6 +64,7 @@ from dashboard.daily_report import (
     CALL_TECHNICAL_COLUMNS,
     NO_DATA,
     DailyReport,
+    GanttRow,
     call_row_values,
     call_sheet_header,
 )
@@ -733,6 +734,28 @@ def _release_header_rows(report: DailyReport) -> list[list[str]]:
     ]
 
 
+def _gantt_free_text(item: GanttRow) -> str:
+    """Свободные интервалы: у неизвестной смены «нет данных», а не прочерк.
+
+    Прочерк читается как «окон нет», а это утверждение о смене, которой нет в
+    источнике. Прочерк остаётся только у подтверждённой смены без окон.
+    """
+    if not item.shift_known:
+        return NO_DATA
+    return item.free_text
+
+
+def _gantt_minutes_text(item: GanttRow) -> str:
+    """Минуты смены: без подтверждённой смены ноль не показывается.
+
+    Ноль свободных минут честен только тогда, когда смена подтверждена и
+    полностью занята. Иначе в расчёте нет данных — так и пишется.
+    """
+    if not item.shift_known:
+        return f"доступно {NO_DATA}, занято {NO_DATA}, свободно {NO_DATA}"
+    return item.minutes_text
+
+
 def _summary_block(report: DailyReport) -> list[list[str]]:
     """Блок выпуска на листе «Сводка»: шапка и те же разделы, что в Excel."""
     rows: list[list[str]] = [[SUMMARY_TITLE]]
@@ -772,8 +795,8 @@ def _summary_block(report: DailyReport) -> list[list[str]]:
                     item.staff_name,
                     "да" if item.shift_known else "нет",
                     item.load_text,
-                    item.free_text,
-                    item.minutes_text,
+                    _gantt_free_text(item),
+                    _gantt_minutes_text(item),
                     item.warnings_text,
                 ]
             )
