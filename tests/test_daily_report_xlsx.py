@@ -23,6 +23,7 @@ from dashboard.daily_report import (
 )
 from dashboard.daily_report_xlsx import (
     CALL_SHEET,
+    GANTT_WINDOWS_CHART_TITLE,
     PROBLEM_COLOR,
     SUMMARY_COLUMN_WIDTHS,
     SUMMARY_SHEET,
@@ -355,14 +356,39 @@ class WorkbookStructureTests(unittest.TestCase):
         self.assertNotIn("Рекомендации нет", text)
         self.assertNotIn("Сценарий переноса есть ниже", text)
 
-    def test_chart_is_attached_to_summary(self) -> None:
+    def test_charts_are_attached_to_summary(self) -> None:
         charts = getattr(self.workbook[SUMMARY_SHEET], "_charts", [])
-        self.assertEqual(len(charts), 1)
-        load_chart = charts[0]
-        self.assertEqual(load_chart.type, "col")
+        self.assertEqual(len(charts), 2)
+        timeline = next(chart for chart in charts if chart.type == "bar")
+        load_chart = next(chart for chart in charts if chart.type == "col")
+        # Полосовая — окна мастера по времени: по серии на получасовой слот.
+        self.assertEqual(timeline.grouping, "stacked")
+        self.assertGreater(len(timeline.series), 1)
+        # Столбчатая — загрузка за день: одна серия и один столбец на мастера.
+        self.assertEqual(load_chart.grouping, "clustered")
         self.assertEqual(len(load_chart.series), 1)
         # Источник данных — скрытые столбцы: без этого Excel не рисует диаграмму.
         self.assertFalse(load_chart.visible_cells_only)
+        self.assertFalse(timeline.visible_cells_only)
+
+    def test_timeline_chart_has_slot_series_and_legend(self) -> None:
+        charts = getattr(self.workbook[SUMMARY_SHEET], "_charts", [])
+        timeline = next(chart for chart in charts if chart.type == "bar")
+        title = timeline.title.tx.rich.p[0].r[0].t
+        self.assertEqual(title, GANTT_WINDOWS_CHART_TITLE)
+        masters = len(_report().gantt)
+        # Цвет сегмента — статус слота: у каждого мастера своя точка в серии.
+        for series in timeline.series:
+            self.assertEqual(len(series.dPt), masters)
+            self.assertTrue(series.dPt[0].spPr.solidFill)
+        text = " ".join(
+            str(cell.value)
+            for row in self.workbook[SUMMARY_SHEET].iter_rows()
+            for cell in row
+            if cell.value
+        )
+        self.assertIn("Легенда:", text)
+        self.assertIn("Нет данных (не свободно)", text)
 
     def test_summary_column_widths_are_applied(self) -> None:
         summary = self.workbook[SUMMARY_SHEET]
@@ -436,21 +462,62 @@ class WorkbookStructureTests(unittest.TestCase):
         }
         load_cell = data["Борис"][header.index("Загрузка")]
         minutes_cell = data["Борис"][header.index("Минуты")]
+        free_cell = data["Борис"][header.index("Свободные интервалы")]
         self.assertEqual(load_cell, NO_DATA)
         self.assertEqual(
             minutes_cell,
             f"доступно {NO_DATA}, занято {NO_DATA}, свободно {NO_DATA}",
         )
+        # Прочерк читался бы как «окон нет»: у неизвестной смены — «нет данных».
+        self.assertEqual(free_cell, NO_DATA)
         text = " ".join(
             str(value) for row in rows for value in row if value is not None
         )
         self.assertIn("Без данных о загрузке", text)
-        # В диаграмме только мастер в смене: одна строка данных (строка 2).
+        # В столбчатой диаграмме только мастер в смене: строка 2.
         charts = getattr(summary, "_charts", [])
-        self.assertEqual(len(charts), 1)
-        series = charts[0].series[0]
+        self.assertEqual(len(charts), 2)
+        load_chart = next(chart for chart in charts if chart.type == "col")
+        series = load_chart.series[0]
         self.assertTrue(series.val.numRef.f.endswith("$2"), series.val.numRef.f)
         self.assertTrue(series.cat.numRef.f.endswith("$2"), series.cat.numRef.f)
+
+    def test_confirmed_full_shift_keeps_zero_free_minutes(self) -> None:
+        report = _report()
+        busy = GanttRow(
+            day=DAY,
+            staff_id="77",
+            staff_name="Вера",
+            cells=(),
+            free_intervals=(),
+            free_minutes=0.0,
+            available_minutes=600.0,
+            occupied_minutes=600.0,
+            load_percent=100,
+            shift_known=True,
+        )
+        report = replace(report, gantt=(*report.gantt, busy))
+        path = Path(self._temp.name) / "full_shift.xlsx"
+        write_daily_report_xlsx(report, path, administrators=(ADMIN,))
+        summary = load_workbook(path)[SUMMARY_SHEET]
+        rows = list(summary.iter_rows(values_only=True))
+        header_index = next(
+            index
+            for index, row in enumerate(rows)
+            if row and row[0] == "Мастер" and "Смена подтверждена" in row
+        )
+        header = list(rows[header_index])
+        data = {
+            row[0]: row
+            for row in rows[header_index + 1: header_index + 3]
+            if row
+        }
+        # Смена подтверждена и полностью занята: ноль свободных минут честен.
+        self.assertEqual(
+            data["Вера"][header.index("Минуты")],
+            "доступно 600, занято 600, свободно 0",
+        )
+        self.assertEqual(data["Вера"][header.index("Свободные интервалы")], "—")
 
     def test_technical_columns_are_hidden(self) -> None:
         calls = self._call_sheet()

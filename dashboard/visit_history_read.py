@@ -16,15 +16,22 @@
 определяется существующим `service_categories.resolve_group` — второго
 правила классификации не создаётся.
 
+Для отчёта по администраторам добавлено чтение записей филиала за диапазон дат
+(`records_between`): оно возвращает момент создания записи, автора записи и
+суммы, которые сохраняются при загрузке истории. Эти поля только читаются:
+если локальная история ещё не содержит их, функция сообщает об этом ошибкой
+и ничего не меняет в базе.
+
 Сеть не вызывается.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -269,3 +276,161 @@ def last_direction_visit_date(
         limit=MAX_LIMIT,
     )
     return visits[0].visit_date if visits else None
+
+
+@dataclass(frozen=True)
+class PeriodRecord:
+    """Запись филиала за период: визит, момент создания записи и сумма."""
+
+    company_id: str
+    record_id: str
+    client_key: str
+    staff_id: str
+    staff_name: str
+    starts_at: str
+    starts_date: date
+    attendance: int | None
+    created_at: datetime | None
+    created_user_id: int | None
+    cost: float | None
+    cost_to_pay: float | None
+    deleted: bool | None
+
+
+def _created_moment(value: Any) -> datetime | None:
+    """Момент создания записи из базы; нет данных — ``None``, не догадка."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_money(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def records_between(
+    path: Path | str,
+    *,
+    company_id: str,
+    created_from: date | None = None,
+    created_to: date | None = None,
+    starts_from: date | None = None,
+    starts_to: date | None = None,
+    attendance: int | None = None,
+    limit: int = DEFAULT_LIMIT,
+    connection: sqlite3.Connection | None = None,
+) -> tuple[PeriodRecord, ...]:
+    """Записи филиала за диапазон дат создания записи и/или даты визита.
+
+    Читает только существующую таблицу `visit_history_records` (только
+    ``SELECT``). ``created_from``/``created_to`` — границы по дате создания
+    записи (``created_at``, включительно), ``starts_from``/``starts_to`` — по
+    дате визита (``starts_date``, включительно). ``attendance`` сужает до
+    одного кода посещаемости. Пустая граница — без ограничения по этой
+    стороне.
+
+    Строки без ``created_at`` в диапазон по дате создания не попадают: дата
+    создания неизвестна, и приписывать её к периоду нельзя. Отсутствующая
+    сумма или автор возвращаются как ``None`` («нет данных»), а не ``0``.
+    """
+    company = normalize_identifier(company_id)
+    if company is None:
+        raise VisitHistoryReadError(
+            "Не задан корректный ID филиала для чтения записей."
+        )
+    if limit <= 0:
+        return ()
+    limit = min(int(limit), MAX_LIMIT)
+
+    clauses = ["company_id = ?"]
+    params: list[Any] = [company]
+    if created_from is not None:
+        clauses.append("substr(created_at, 1, 10) >= ?")
+        params.append(created_from.isoformat())
+    if created_to is not None:
+        clauses.append("substr(created_at, 1, 10) <= ?")
+        params.append(created_to.isoformat())
+    if starts_from is not None:
+        clauses.append("starts_date >= ?")
+        params.append(starts_from.isoformat())
+    if starts_to is not None:
+        clauses.append("starts_date <= ?")
+        params.append(starts_to.isoformat())
+    if attendance is not None:
+        clauses.append("attendance = ?")
+        params.append(int(attendance))
+
+    sql = (
+        "SELECT company_id, record_id, client_key, staff_id, staff_name,"
+        " starts_at, starts_date, attendance, created_at, created_user_id,"
+        " cost, cost_to_pay, deleted FROM visit_history_records WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY starts_date, record_id LIMIT ?"
+    )
+    params.append(limit)
+
+    own_connection = connection is None
+    if own_connection:
+        connection = _connect_read_only(Path(path))
+    assert connection is not None
+    try:
+        try:
+            rows = connection.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise VisitHistoryReadError(
+                "История визитов ещё не содержит момент создания записи и "
+                f"суммы ({exc}). Загрузите историю заново — новые поля "
+                "заполнятся при загрузке."
+            ) from exc
+        except sqlite3.Error as exc:
+            raise VisitHistoryReadError(
+                f"Не удалось прочитать записи филиала за период: {exc}"
+            ) from exc
+
+        found: list[PeriodRecord] = []
+        for row in rows:
+            try:
+                visit_date = date.fromisoformat(str(row["starts_date"])[:10])
+            except ValueError:
+                continue
+            deleted = _optional_int(row["deleted"])
+            found.append(
+                PeriodRecord(
+                    company_id=str(row["company_id"]),
+                    record_id=str(row["record_id"]),
+                    client_key=str(row["client_key"] or ""),
+                    staff_id=normalize_identifier(row["staff_id"]) or "",
+                    staff_name=str(row["staff_name"] or ""),
+                    starts_at=str(row["starts_at"] or ""),
+                    starts_date=visit_date,
+                    attendance=_optional_int(row["attendance"]),
+                    created_at=_created_moment(row["created_at"]),
+                    created_user_id=_optional_int(row["created_user_id"]),
+                    cost=_optional_money(row["cost"]),
+                    cost_to_pay=_optional_money(row["cost_to_pay"]),
+                    deleted=None if deleted is None else bool(deleted),
+                )
+            )
+        return tuple(found)
+    finally:
+        if own_connection:
+            connection.close()

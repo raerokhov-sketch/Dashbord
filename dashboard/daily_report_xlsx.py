@@ -7,9 +7,10 @@
 Что делает модуль:
 
 * пишет уже посчитанный `dashboard/daily_report.py`, ничего не считая заново;
-* диаграмма загрузки — столбчатая по мастерам, стоящим в смене: один столбец
-  на мастера, процент загрузки за день и подпись значения; данные диаграммы
-  лежат в скрытом блоке, скрытая таблица с теми же цифрами остаётся в файле;
+* диаграммы загрузки на «Сводке» две: полосовая по получасовым слотам
+  («окна мастера по времени», цвет сегмента — статус клетки) и столбчатая по
+  мастерам в смене (процент загрузки за день); данные обеих лежат в скрытых
+  блоках, скрытая таблица с теми же цифрами остаётся в файле;
 * пояснения на «Сводке» объединены по всей ширине листа и переносятся;
 * блок «Проблемные записи» выделен красным; в блоке переносов только
   сценарии и подсказки, требующие действия;
@@ -36,6 +37,8 @@ from typing import Any, Iterable, Mapping, Sequence
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
 from openpyxl.chart.label import DataLabelList
+from openpyxl.chart.marker import DataPoint
+from openpyxl.chart.shapes import GraphicalProperties
 from openpyxl.comments import Comment
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Protection, Side
 from openpyxl.utils import get_column_letter
@@ -70,6 +73,15 @@ from dashboard.daily_report import (
     call_sheet_header,
     call_row_values,
 )
+from dashboard.timeline import (
+    STATUS_BREAK,
+    STATUS_BLOCKED,
+    STATUS_BUSY,
+    STATUS_FREE,
+    STATUS_OFF,
+    STATUS_REPORT_TITLES,
+    STATUS_UNKNOWN,
+)
 
 SUMMARY_SHEET = "Сводка"
 CALL_SHEET = "Кого позвать"
@@ -97,6 +109,26 @@ WINDOW_NO_ACTION_KINDS = frozenset({"Окно"})
 # Цвет столбцов диаграммы загрузки по мастерам: один нейтральный синий, процент
 # загрузки не кодирует статус слота.
 LOAD_CHART_COLOR = "2E90FA"
+
+# Заголовок полосовой диаграммы окон: одна строка — один мастер, цвет сегмента
+# кодирует статус получасового слота (те же цвета, что на ленте дашборда).
+GANTT_WINDOWS_CHART_TITLE = "Окна мастеров по времени, получасовые слоты"
+STATUS_FILLS: dict[str, str] = {
+    STATUS_BUSY: "FDA29B",
+    STATUS_FREE: "ABEFC6",
+    STATUS_BREAK: "FEDF89",
+    STATUS_BLOCKED: "D6BBFB",
+    STATUS_OFF: "D0D5DD",
+    STATUS_UNKNOWN: "F2F4F7",
+}
+STATUS_ORDER = (
+    STATUS_BUSY,
+    STATUS_FREE,
+    STATUS_BREAK,
+    STATUS_BLOCKED,
+    STATUS_OFF,
+    STATUS_UNKNOWN,
+)
 
 FONT_HEADER = Font(bold=True, color="FFFFFF")
 FILL_HEADER = PatternFill("solid", fgColor="344054")
@@ -139,6 +171,10 @@ SUMMARY_COLUMN_WIDTHS: dict[str, float] = {
 # Скрытый блок данных диаграммы загрузки («Мастер», «Загрузка, %»): два
 # столбца сразу после скрытых служебных столбцов администратора.
 SUMMARY_HELPER_COLUMN = SUMMARY_ADMIN_ID_VALUE_COLUMN + 1
+
+# Скрытый блок данных полосовой диаграммы окон: «Мастер» и столбец на каждый
+# получасовой слот. Отдельный диапазон, чтобы диаграммы не делили ячейки.
+SUMMARY_TIMELINE_HELPER_COLUMN = SUMMARY_HELPER_COLUMN + 2
 
 
 # Столбцы, которые администратор может править: контактные поля, «Канал»,
@@ -493,6 +529,153 @@ def _write_windows(ws: Worksheet, report: DailyReport, *, row: int) -> int:
     return row + 1
 
 
+def _gantt_free_text(item: GanttRow) -> str:
+    """Свободные интервалы: у неизвестной смены «нет данных», а не прочерк.
+
+    Прочерк читается как «окон нет», а это утверждение о смене, которой нет в
+    источнике. Прочерк остаётся только у подтверждённой смены без окон.
+    """
+    if not item.shift_known:
+        return NO_DATA
+    return item.free_text
+
+
+def _gantt_minutes_text(item: GanttRow) -> str:
+    """Минуты смены: без подтверждённой смены ноль не показывается.
+
+    Ноль свободных минут честен только тогда, когда смена подтверждена и
+    полностью занята. Иначе в расчёте нет данных — так и пишется.
+    """
+    if not item.shift_known:
+        return f"доступно {NO_DATA}, занято {NO_DATA}, свободно {NO_DATA}"
+    return item.minutes_text
+
+
+def _gantt_status_series(
+    report: DailyReport,
+) -> tuple[list[int], dict[tuple[str, int], str]]:
+    """Серии полосовой диаграммы: номера получасовых слотов и статус клетки.
+
+    Серия — один получасовой слот, поэтому накопительная полоса читается как
+    временная шкала дня; цвет сегмента берётся из статуса клетки мастера.
+    Новых расчётов нет: статусы уже посчитаны в `report.gantt`.
+    """
+    slots: list[int] = []
+    status_by_cell: dict[tuple[str, int], str] = {}
+    for gantt_row in report.gantt:
+        for index, cell in enumerate(gantt_row.cells):
+            if index not in slots:
+                slots.append(index)
+            status_by_cell[(gantt_row.staff_id, index)] = cell.status
+    slots.sort()
+    return slots, status_by_cell
+
+
+def _point_fill(color: str) -> GraphicalProperties:
+    """Сплошная заливка отдельной точки диаграммы: цвет = статус слота."""
+    props = GraphicalProperties(solidFill=color)
+    props.line.solidFill = "FFFFFF"
+    props.line.width = 3000
+    return props
+
+
+def _write_timeline_helper(
+    ws: Worksheet,
+    report: DailyReport,
+    slots: Sequence[int],
+    *,
+    column: int,
+) -> int:
+    """Скрытый блок полосовой диаграммы: мастер и по столбцу на каждый слот.
+
+    Единица означает «слот есть у мастера»: накопительная диаграмма даёт
+    сплошную полосу дня, а пустые ячейки не рисуются вовсе.
+    """
+    ws.cell(row=1, column=column, value="Мастер").font = FONT_HINT
+    for offset, slot in enumerate(slots):
+        ws.cell(
+            row=1, column=column + 1 + offset, value=f"Слот {slot + 1}"
+        ).font = FONT_HINT
+    for index, gantt_row in enumerate(report.gantt):
+        target_row = 2 + index
+        ws.cell(row=target_row, column=column, value=gantt_row.staff_name)
+        for offset, slot in enumerate(slots):
+            value = 1 if slot < len(gantt_row.cells) else None
+            ws.cell(row=target_row, column=column + 1 + offset, value=value)
+    last_column = column + len(slots)
+    for number in range(column, last_column + 1):
+        ws.column_dimensions[get_column_letter(number)].hidden = True
+    return last_column
+
+
+def _build_timeline_chart(
+    ws: Worksheet,
+    report: DailyReport,
+    slots: Sequence[int],
+    status_by_cell: Mapping[tuple[str, int], str],
+    *,
+    name_column: int,
+) -> BarChart:
+    """Полосовая диаграмма окон: строка на мастера, цвет — статус слота."""
+    chart = BarChart()
+    chart.type = "bar"
+    chart.grouping = "stacked"
+    chart.overlap = 100
+    chart.gapWidth = 30
+    chart.title = GANTT_WINDOWS_CHART_TITLE
+    chart.y_axis.title = "Мастер"
+    chart.x_axis.title = "Получасовые слоты дня в порядке времени"
+    chart.legend = None
+    chart.visible_cells_only = False
+    data = Reference(
+        ws,
+        min_col=name_column + 1,
+        max_col=name_column + len(slots),
+        min_row=1,
+        max_row=1 + len(report.gantt),
+    )
+    categories = Reference(
+        ws, min_col=name_column, min_row=2, max_row=1 + len(report.gantt)
+    )
+    chart.add_data(data, titles_from_data=True)
+    chart.set_categories(categories)
+    chart.height = max(7.0, 1.8 + 0.8 * len(report.gantt))
+    chart.width = 28
+    for series_index, slot in enumerate(slots):
+        series = chart.series[series_index]
+        series.graphicalProperties.line.solidFill = "FFFFFF"
+        series.graphicalProperties.line.width = 4000
+        series.dPt = [
+            DataPoint(
+                idx=row_index,
+                spPr=_point_fill(
+                    STATUS_FILLS[
+                        status_by_cell.get(
+                            (gantt_row.staff_id, slot), STATUS_UNKNOWN
+                        )
+                    ]
+                ),
+            )
+            for row_index, gantt_row in enumerate(report.gantt)
+        ]
+    return chart
+
+
+def _write_status_legend(ws: Worksheet, *, row: int) -> int:
+    """Подписи цветов под полосовой диаграммой: цвет = статус слота."""
+    ws.cell(row=row, column=1, value="Легенда:").font = Font(bold=True)
+    for offset, status in enumerate(STATUS_ORDER):
+        cell = ws.cell(
+            row=row,
+            column=2 + offset,
+            value=STATUS_REPORT_TITLES[status],
+        )
+        cell.fill = PatternFill("solid", fgColor=STATUS_FILLS[status])
+        cell.border = BORDER_THIN
+        cell.alignment = Alignment(horizontal="center", wrap_text=True)
+    return row + 1
+
+
 def _write_gantt(
     ws: Worksheet,
     report: DailyReport,
@@ -500,11 +683,14 @@ def _write_gantt(
     row: int,
     helper_column: int,
 ) -> int:
-    """Столбчатая диаграмма загрузки по мастерам, стоящим в смене.
+    """Полосовая диаграмма окон по времени и столбчатая загрузка по мастерам.
 
-    Мастера без подтверждённой смены и без расчёта в диаграмму не попадают:
-    они перечислены в пояснении под ней. Таблица с теми же цифрами остаётся
-    на листе скрытой (её можно показать в Excel).
+    Полосовая показывает окна мастера по получасовым слотам (цвет сегмента —
+    статус клетки), столбчатая — процент загрузки за день: сравнивать мастеров
+    по накопительной полосе неудобно, поэтому обе диаграммы остаются. Мастера
+    без подтверждённой смены и без расчёта в столбчатую диаграмму не попадают:
+    они перечислены в пояснении под ней. Таблица с теми же цифрами остаётся на
+    листе скрытой (её можно показать в Excel).
     """
     row = _write_section(ws, "2. Загрузка мастеров на сегодня", row=row)
     for note in report.gantt_notices:
@@ -516,6 +702,29 @@ def _write_gantt(
             row=row,
         )
         return row + 1
+
+    slots, status_by_cell = _gantt_status_series(report)
+    if slots:
+        row = _write_section(ws, GANTT_WINDOWS_CHART_TITLE, row=row)
+        _write_timeline_helper(
+            ws, report, slots, column=SUMMARY_TIMELINE_HELPER_COLUMN
+        )
+        timeline_chart = _build_timeline_chart(
+            ws,
+            report,
+            slots,
+            status_by_cell,
+            name_column=SUMMARY_TIMELINE_HELPER_COLUMN,
+        )
+        ws.add_chart(timeline_chart, f"A{row}")
+        row += _chart_row_reserve(timeline_chart.height)
+        row = _write_status_legend(ws, row=row)
+    else:
+        row = _write_note(
+            ws,
+            "Клеток загрузки нет: полосовая диаграмма не строится.",
+            row=row,
+        )
 
     chart_rows = [
         item
@@ -581,8 +790,8 @@ def _write_gantt(
             item.staff_name,
             "да" if item.shift_known else "нет",
             item.load_text,
-            item.free_text,
-            item.minutes_text,
+            _gantt_free_text(item),
+            _gantt_minutes_text(item),
             item.warnings_text,
         )
         for item in report.gantt
