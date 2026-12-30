@@ -40,7 +40,10 @@ administrators:
     active: true
   - id: 'adm-02'
     name: 'Тамоева Виктория'
-    active: true
+    active: false
   - id: 'adm-03'
     name: 'Ерохова Виктория'
+    active: true
+  - id: 'adm-04'
+    name: 'Кикова Заира'
     active: true
