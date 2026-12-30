@@ -15,8 +15,8 @@
 
 Каждому выпуску соответствует свой блок. Повторный запуск того же выпуска
 перезаписывает системные и технические столбцы на месте, не создавая дублей;
-поля администратора («Как связались», «Следующее действие», «Когда
-перезвонить», «Комментарий») не затираются, а переносятся по ключу клиента
+поля администратора («Канал», «Следующее действие», «Когда перезвонить»,
+«Комментарий») не затираются, а переносятся по ключу клиента
 (`client_key`, при его отсутствии — `mark_key`): отметка остаётся у клиента,
 даже если у строки сменились окно или мастер. Выпуск с другим ``release_id``
 добавляется новым блоком.
@@ -57,7 +57,7 @@ from dashboard.daily_report import (
     CALL_ADMIN_COLUMNS,
     CALL_CHANNEL_CHOICES,
     CALL_CHANNEL_COLUMN,
-    CALL_CHANNEL_LINK_COLUMNS,
+    CALL_CHANNEL_LINKS,
     CALL_LINK_COLUMNS,
     CALL_OPEN_COLUMN,
     CALL_OPEN_PROMPT,
@@ -201,7 +201,6 @@ CALL_COLUMN_WIDTHS_PX = {
 }
 CALL_WRAP_COLUMNS = (
     "Сообщение клиенту",
-    "Как связались",
     "Следующее действие",
     "Когда перезвонить",
     "Комментарий",
@@ -235,21 +234,36 @@ SUMMARY_CHART_HIDDEN_STRATEGY = "SHOW_ALL"
 # строка «нет данных», а не пустое место.
 SUMMARY_CHART_EMPTY_NOTE = "нет данных: нет мастеров с подтверждённой сменой"
 
-# Отметки администратора в таблице ↔ коды в SQLite (`contact_marks`).
+# Отметки администратора в таблице ↔ коды в SQLite (`contact_marks.contact_status`).
+# Ключи — значения столбца «Канал» в нижнем регистре: регистр не важен,
+# «Звонок» и «звонок» — один канал.
 _SHEET_TO_DB_CONTACT = {
-    "WhatsApp": "whatsapp",
-    "Telegram": "telegram",
     "звонок": "call",
+    "whatsapp": "whatsapp",
+    "telegram": "telegram",
+    "max": "max",
+    "sms": "sms",
 }
 _DB_TO_SHEET_CONTACT = {
     "whatsapp": "WhatsApp",
     "telegram": "Telegram",
-    "call": "звонок",
+    "call": "Звонок",
     "whatsapp_telegram": "WhatsApp",
+    "max": "MAX",
+    "sms": "SMS",
 }
 
 # Коды `contact_marks.contact_status`, которые ставит администратор в листе.
 CONTACT_STATUSES = frozenset(_SHEET_TO_DB_CONTACT.values())
+
+
+def _sheet_contact_code(value: Any) -> str:
+    """Код канала по значению «Канала»: регистр не важен, неизвестное — ``""``."""
+    text = _cell(value).strip()
+    if not text:
+        return ""
+    return _SHEET_TO_DB_CONTACT.get(text.casefold(), "")
+
 _SHEET_DATE_FORMATS = (
     "%d.%m.%Y %H:%M",
     "%d.%m.%Y",
@@ -512,15 +526,20 @@ def _read_call_marks(
 ) -> dict[str, dict[str, Any]]:
     """Отметки администратора из блоков листа «Кого позвать» по ключу клиента.
 
-    Если блоков несколько, более свежий (по строке ``Сформирован``) перекрывает
-    старый. Пустые ячейки пропускаются: пустое значение не затирает отметку.
+    Канал касания — столбец «Канал». Если блоков несколько, более свежий (по
+    строке ``Сформирован``) перекрывает старый. Пустые ячейки пропускаются:
+    пустое значение не затирает отметку.
     """
     header_list = list(headers)
     key_index = _client_key_index(header_list)
     if key_index is None:
         return {}
     width = len(header_list)
-    contact_index = header_list.index("Как связались")
+    contact_index = (
+        header_list.index(CALL_CHANNEL_COLUMN)
+        if CALL_CHANNEL_COLUMN in header_list
+        else None
+    )
     action_index = header_list.index("Следующее действие")
     remind_index = header_list.index("Когда перезвонить")
     comment_index = header_list.index("Комментарий")
@@ -541,7 +560,9 @@ def _read_call_marks(
             client_key = cells[key_index].strip()
             if not client_key:
                 continue
-            contact = cells[contact_index].strip()
+            contact = (
+                cells[contact_index].strip() if contact_index is not None else ""
+            )
             action = cells[action_index].strip()
             remind = cells[remind_index].strip()
             comment = cells[comment_index].strip()
@@ -549,7 +570,7 @@ def _read_call_marks(
                 continue
             entry = marks.setdefault(client_key, {})
             if contact:
-                entry["contact_status"] = _SHEET_TO_DB_CONTACT.get(contact, contact)
+                entry["contact_status"] = _sheet_contact_code(contact) or contact
             if action:
                 entry["next_action"] = action
             if remind:
@@ -669,7 +690,7 @@ def _apply_sql_marks(
     if key_index is None:
         return block
     columns = {
-        "contact": headers.index("Как связались"),
+        "contact": headers.index(CALL_CHANNEL_COLUMN),
         "next_action": headers.index("Следующее действие"),
         "callback_date": headers.index("Когда перезвонить"),
         "comment": headers.index("Комментарий"),
@@ -917,17 +938,24 @@ def _call_sheet_header_rows(report: DailyReport) -> list[list[str]]:
 
 # --- «Канал» и «Открыть»: выбор канала, формула и скрытые ссылки -----------
 
-# Каналы, которые Google Таблицы не открывают прямой ссылкой из ячейки:
-# `tel:` и `sms:` в `HYPERLINK` не работают, поэтому для них «Открыть»
-# показывает номер и подпись вместо ссылки. Сторонние редиректы не нужны.
-CALL_PLAIN_CHANNELS = ("Звонок", "SMS")
+# Каналы без прямой ссылки: `tel:` и `sms:` в `HYPERLINK` не работают, у MAX
+# своей ссылки нет. Для них «Открыть» показывает номер и подпись вместо
+# ссылки. Сторонние редиректы не нужны.
+CALL_PLAIN_CHANNELS = ("Звонок", "SMS", "MAX")
+# Функциональные форматы столбцов листа «Кого позвать» (`repeatCell`):
+# телефон — текст (номер не превращается в число), дата перезвона — дата.
+_CALL_NUMBER_FORMATS: dict[str, dict[str, str]] = {
+    "Телефон": {"type": "TEXT", "pattern": "@"},
+    "Когда перезвонить": {"type": "DATE", "pattern": "dd.mm.yyyy"},
+}
 
 
 def call_open_formula(row_number: int, headers: Sequence[str]) -> str:
     """Формула «Открыть» для строки `row_number` листа (1-based).
 
-    Канал берётся из столбца «Канал», ссылка — из скрытого столбца того же
-    канала (`CALL_CHANNEL_LINK_COLUMNS`). Запись идёт через `USER_ENTERED`,
+    Канал берётся из столбца «Канал», ссылка — из скрытого столбца канала
+    (`CALL_CHANNEL_LINKS`: соответствие по имени, а не по позиции, поэтому
+    канал без ссылки формулу не ломает). Запись идёт через `USER_ENTERED`,
     но разделитель аргументов — `;`: таблица в локали ru_RU понимает только
     его, запятая даёт #ERROR! «Formula parse error». Имена функций английские;
     массивы-константы только вертикальные (`;` между строками), горизонтальных
@@ -940,13 +968,13 @@ def call_open_formula(row_number: int, headers: Sequence[str]) -> str:
 
     channel = ref(CALL_CHANNEL_COLUMN)
     phone = ref("Телефон")
-    links = ";".join(ref(name) for name in CALL_CHANNEL_LINK_COLUMNS)
-    choices = ";".join(f'"{name}"' for name in CALL_CHANNEL_CHOICES)
+    links = ";".join(ref(column) for _, column in CALL_CHANNEL_LINKS)
+    linked = ";".join(f'"{name}"' for name, _ in CALL_CHANNEL_LINKS)
     plain = ";".join(f'{channel}="{name}"' for name in CALL_PLAIN_CHANNELS)
     return (
         f"=IFERROR(IF(OR({plain});"
         f'{phone}&" — скопируйте номер";'
-        f"HYPERLINK(INDEX({{{links}}};MATCH({channel};{{{choices}}};0));"
+        f"HYPERLINK(INDEX({{{links}}};MATCH({channel};{{{linked}}};0));"
         f'"Открыть: "&{channel}));'
         f'"{CALL_OPEN_PROMPT}")'
     )
@@ -976,9 +1004,11 @@ def _call_channel_map(
 ) -> dict[str, str]:
     """Значения столбца «Канал» из листа по `mark_key` (только непустые).
 
-    «Канал» — отметка администратора, но в SQLite она не хранится: при
-    перезаписи листа значение переносится по `mark_key`. Пустая ячейка
-    непустое значение не затирает. Строка заголовков ищется по `mark_key`.
+    «Канал» — отметка администратора: она хранится в `contact_marks`
+    (`contact_status`) и переносится по `mark_key`, а здесь дополнительно
+    возвращается в новые строки по `mark_key` до записи в SQLite. Пустая
+    ячейка непустое значение не затирает. Строка заголовков ищется по
+    `mark_key`.
     """
     header = list(headers)
     if CALL_CHANNEL_COLUMN not in header or "mark_key" not in header:
@@ -1082,11 +1112,16 @@ def _call_controls_requests(
     headers: Sequence[str],
     row_numbers: Sequence[int],
 ) -> list[dict[str, Any]]:
-    """Запросы `batchUpdate`: скрыть столбцы-ссылки и список каналов.
+    """Запросы `batchUpdate`: скрыть столбцы-ссылки, список каналов и форматы.
 
     Столбцы скрываются (`hiddenByUser`), а не удаляются: на них ссылается
     формула «Открыть». `setDataValidation` заменяет правило в тех же ячейках,
-    поэтому повторный запуск не копит правила.
+    `repeatCell` — формат ячеек, поэтому повторный запуск не копит ни правила,
+    ни форматы.
+
+    Функциональные форматы: «Телефон» — текст (номер не превращается в число и
+    не теряет ведущие знаки), «Когда перезвонить» — дата `dd.mm.yyyy`.
+    Остальное оформление листа не трогается.
     """
     header = list(headers)
     requests: list[dict[str, Any]] = []
@@ -1108,6 +1143,30 @@ def _call_controls_requests(
                 }
             }
         )
+    if row_numbers:
+        first_row = min(row_numbers) - 1
+        last_row = max(row_numbers)
+        for name, number_format in _CALL_NUMBER_FORMATS.items():
+            if name not in header:
+                continue
+            index = header.index(name)
+            requests.append(
+                {
+                    "repeatCell": {
+                        "range": {
+                            "sheetId": sheet_id,
+                            "startRowIndex": first_row,
+                            "endRowIndex": last_row,
+                            "startColumnIndex": index,
+                            "endColumnIndex": index + 1,
+                        },
+                        "cell": {
+                            "userEnteredFormat": {"numberFormat": number_format}
+                        },
+                        "fields": "userEnteredFormat.numberFormat",
+                    }
+                }
+            )
     if CALL_CHANNEL_COLUMN in header and row_numbers:
         index = header.index(CALL_CHANNEL_COLUMN)
         requests.append(
@@ -2058,7 +2117,11 @@ def _marks_by_key(
                 f"в листе «{CALL_SHEET}» нет столбца «{name}»: отметки нельзя "
                 "сопоставить с клиентом. Лист не изменён."
             )
-    missing = [name for name in CALL_ADMIN_COLUMNS if name not in header_row]
+    missing = [
+        name
+        for name in (*CALL_ADMIN_COLUMNS, CALL_CHANNEL_COLUMN)
+        if name not in header_row
+    ]
     if missing:
         raise DailyReportSheetsError(
             "в листе «Кого позвать» нет столбцов отметок: "
@@ -2072,7 +2135,8 @@ def _marks_by_key(
     for row_no, row in enumerate(data, start=1):
         cells = list(row)[:width] + [""] * max(0, width - len(row))
         values = {name: cells[columns[name]].strip() for name in CALL_ADMIN_COLUMNS}
-        if not any(values.values()):
+        channel = cells[columns[CALL_CHANNEL_COLUMN]].strip()
+        if not any(values.values()) and not channel:
             continue
         key = cells[columns["mark_key"]].strip()
         if not key:
@@ -2088,11 +2152,11 @@ def _marks_by_key(
             )
         entry = marks.setdefault(key, {})
         entry.setdefault("client_key", client_key)
-        contact, action, remind, comment = (
-            values[name] for name in CALL_ADMIN_COLUMNS
-        )
-        if contact:
-            entry["contact_status"] = _SHEET_TO_DB_CONTACT.get(contact, contact)
+        if channel:
+            # Неизвестное значение остаётся как есть: его проверит запись в
+            # SQLite и остановит запуск до очистки листа.
+            entry["contact_status"] = _sheet_contact_code(channel) or channel
+        action, remind, comment = (values[name] for name in CALL_ADMIN_COLUMNS)
         if action:
             entry["next_action"] = action
         if remind:
@@ -2210,7 +2274,8 @@ def read_report_from_sheets(
     Таблицы идут в базу тем же импортом, что и из XLSX. Дата работы,
     администратор и выпуск читаются из шапки «Сводки»: дата — только
     ДД.ММ.ГГГГ, администратор — как написано, `release_id` — до первого « · ».
-    Колонка «Канал» не читается: она остаётся только в листе.
+    Колонка «Канал» читается: значение уходит в `contact_status` тем же
+    разбором, что и «Как связались» в старых отчётах (резерв на один прогон).
     """
     company = str(company_id or "").strip()
     if not (company.isascii() and company.isdigit()):
@@ -2859,6 +2924,29 @@ def rewrite_call_sheet(
     )
 
 
+def _previous_mark(store: Any, mark_key: str) -> dict[str, Any] | None:
+    """Сохранённая отметка `contact_marks` по `mark_key`; нет доступа — ``None``."""
+    getter = getattr(store, "get_mark", None)
+    if getter is None:
+        return None
+    try:
+        found = getter(mark_key)
+    except Exception:  # noqa: BLE001 - поддельная или недоступная база
+        return None
+    return found if isinstance(found, Mapping) else None
+
+
+def _sheet_date(value: Any) -> date | None:
+    """Дата из строки `ГГГГ-ММ-ДД`; иначе ``None``."""
+    text = str(value or "").strip()[:10]
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 def _mark_work_date(entry: Mapping[str, str], company_id: str, fallback: date) -> date:
     """Дата работы отметки: из `release_id` филиала, иначе — дата запуска."""
     match = _RELEASE_DATE_RE.match(str(entry.get("release_id") or "").strip())
@@ -2884,6 +2972,11 @@ def _store_sheet_marks(
     Пустые поля не затирают сохранённые: пустой статус не передаётся, а
     остальные поля защищает `upsert_marks`. Неизвестный статус не угадывается:
     такая отметка остаётся в листе, а запуск останавливается до очистки.
+
+    «Канал» хранится в `contact_status` и переносится по `mark_key`. Дата
+    работы у неизменившегося канала не обновляется: это дата первого касания,
+    поэтому перенесённое значение не считается новым касанием (см.
+    `admin_task_import._channel_is_carried`).
     """
     if not marks:
         return 0
@@ -2910,7 +3003,7 @@ def _store_sheet_marks(
         contact = str(entry.get("contact_status") or "").strip()
         status = ""
         if contact:
-            status = _SHEET_TO_DB_CONTACT.get(contact) or contact
+            status = _sheet_contact_code(contact) or contact
             if status not in CONTACT_STATUSES:
                 raise DailyReportSheetsError(
                     f"неизвестная отметка «{contact}» (mark_key {mark_key}); "
@@ -2924,13 +3017,21 @@ def _store_sheet_marks(
                 f"отметка mark_key {mark_key} относится к филиалу "
                 f"{row_company}, а запуск — {expected}. Лист не изменён."
             )
+        day = _mark_work_date(entry, expected, work_date)
+        previous = _previous_mark(store, mark_key)
+        if (
+            status
+            and previous is not None
+            and str(previous.get("contact_status") or "").strip() == status
+        ):
+            stored_day = _sheet_date(str(previous.get("work_date") or ""))
+            if stored_day is not None:
+                day = stored_day
         records.append(
             {
                 "mark_key": mark_key,
                 "company_id": expected,
-                "work_date": _mark_work_date(
-                    entry, expected, work_date
-                ).isoformat(),
+                "work_date": day.isoformat(),
                 "release_id": str(entry.get("release_id") or "").strip(),
                 "task_id": str(entry.get("task_id") or "").strip(),
                 "imported_at": now_text,

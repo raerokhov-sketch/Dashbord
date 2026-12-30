@@ -4,7 +4,7 @@
 (`dashboard/daily_report_xlsx.py`) и переносит поля администратора в
 локальный `dashboard/.data/admin_task_status.json`:
 
-* «Как связались» → «Связались» (`contact_status`);
+* «Канал» → «Связались» (`contact_status`);
 * «Следующее действие» (Не беспокоить) → «Не беспокоить»;
 * «Когда перезвонить» → «Напомнить через»;
 * «Комментарий» = УДАЛИТЬ → удаление записи.
@@ -22,12 +22,13 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import zipfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from io import BytesIO
 from pathlib import Path
-from typing import Any, BinaryIO, Iterable, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from openpyxl import load_workbook
@@ -35,6 +36,8 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 from dashboard.admin_task_status import (
     CONTACT_CALL,
+    CONTACT_MAX,
+    CONTACT_SMS,
     CONTACT_TELEGRAM,
     CONTACT_WHATSAPP,
     CONTACT_WHATSAPP_TELEGRAM,
@@ -49,6 +52,8 @@ from dashboard.admin_registry import (
     default_admin_registry_path,
     load_admin_registry,
 )
+from dashboard.contact_log import ContactLogError, ContactLogStore
+from dashboard.daily_report import CALL_CHANNEL_COLUMN
 from dashboard.daily_report_xlsx import CALL_SHEET, SUMMARY_SHEET
 from dashboard.invite_marks import parse_key
 from dashboard.contact_store import (
@@ -65,7 +70,10 @@ DEFAULT_TIMEZONE = "Europe/Moscow"
 # Имя файла отчёта: «Отчёт_<филиал>_<ГГГГММДД>.xlsx».
 _REPORT_STEM_RE = re.compile(r"^Отчёт_(\d+)_(\d{8})$")
 
-CONTACT_COLUMN = "Как связались"
+# Канал касания: единый столбец «Канал» листа «Кого позвать».
+CONTACT_COLUMN = CALL_CHANNEL_COLUMN
+# Резерв на один прогон: старые отчёты и таблицы, где ещё есть «Как связались».
+LEGACY_CONTACT_COLUMN = "Как связались"
 ACTION_COLUMN = "Следующее действие"
 REMIND_COLUMN = "Когда перезвонить"
 COMMENT_COLUMN = "Комментарий"
@@ -123,15 +131,21 @@ DELETE_MARKER = "удалить"
 # Дата без времени в отчёте: напоминание ставится на утро пояса филиала.
 IMPORT_REMIND_TIME = time(10, 0)
 
-# Значения выпадающего списка «Как связались» и их коды в дашборде.
+# Значения столбца «Канал» и их коды в дашборде (список единый: звонок,
+# WhatsApp, Telegram, MAX, SMS). Старые «Как связались» читаются теми же
+# кодами: «отправил WhatsApp» и т. п.
 CONTACT_IMPORT_CODES: dict[str, str] = {
+    "звонок": CONTACT_CALL,
+    "позвонил": CONTACT_CALL,
+    "call": CONTACT_CALL,
     "whatsapp": CONTACT_WHATSAPP,
     "отправил whatsapp": CONTACT_WHATSAPP,
     "telegram": CONTACT_TELEGRAM,
     "отправил telegram": CONTACT_TELEGRAM,
-    "звонок": CONTACT_CALL,
-    "позвонил": CONTACT_CALL,
-    "call": CONTACT_CALL,
+    "max": CONTACT_MAX,
+    "отправил max": CONTACT_MAX,
+    "sms": CONTACT_SMS,
+    "отправил sms": CONTACT_SMS,
     "whatsapp и telegram": CONTACT_WHATSAPP_TELEGRAM,
     "whatsapp+telegram": CONTACT_WHATSAPP_TELEGRAM,
     "whatsapp, telegram": CONTACT_WHATSAPP_TELEGRAM,
@@ -362,6 +376,14 @@ def _row_values(values: Any, columns: Any) -> dict[str, Any]:
     return result
 
 
+def _contact_value(values: Mapping[str, Any]) -> Any:
+    """Значение канала: «Канал», иначе резерв «Как связались» (один прогон)."""
+    raw = values.get(CONTACT_COLUMN)
+    if _normalized(raw):
+        return raw
+    return values.get(LEGACY_CONTACT_COLUMN)
+
+
 def _row_from_values(
     row_no: int,
     values: Any,
@@ -372,11 +394,11 @@ def _row_from_values(
     """Разобрать поля администратора одной строки."""
     key = _text(values.get(KEY_COLUMN))
     parsed = parse_key(key)
-    raw_contact = _text(values.get(CONTACT_COLUMN))
+    raw_contact = _text(_contact_value(values))
     contact_code = _contact_code(raw_contact)
     if raw_contact and contact_code is None:
         warnings.append(
-            f"Строка {row_no}: неизвестное «Как связались» "
+            f"Строка {row_no}: неизвестное значение «{CONTACT_COLUMN}» "
             f"({raw_contact}) — не применено."
         )
     action = _normalized(values.get(ACTION_COLUMN))
@@ -634,6 +656,22 @@ def detect_report_company(
     )
 
 
+def _legacy_columns(candidate: Mapping[str, int]) -> dict[str, int] | None:
+    """Шапка старого отчёта без «Канала», но с «Как связались» (один прогон)."""
+    if CONTACT_COLUMN in candidate or LEGACY_CONTACT_COLUMN not in candidate:
+        return None
+    missing = [
+        name
+        for name in REQUIRED_COLUMNS
+        if name != CONTACT_COLUMN and name not in candidate
+    ]
+    if missing:
+        return None
+    columns = dict(candidate)
+    columns[CONTACT_COLUMN] = candidate[LEGACY_CONTACT_COLUMN]
+    return columns
+
+
 def _collect_report_rows(
     values_rows: Iterable[Any],
     *,
@@ -661,6 +699,9 @@ def _collect_report_rows(
                 name in candidate for name in REQUIRED_COLUMNS
             ):
                 columns = candidate
+            elif candidate is not None:
+                # Резерв одного прогона: в старой шапке ещё «Как связались».
+                columns = _legacy_columns(candidate)
             continue
         row = _row_values(values, columns)
         release = _text(row.get(RELEASE_COLUMN))
@@ -726,11 +767,10 @@ def report_from_sheet_rows(
 ) -> ReportImport:
     """Собрать `ReportImport` из значений листов Google Таблицы.
 
-    Разбор строк тот же, что у XLSX (`read_report`): `mark_key`, «Как
-    связались», «Следующее действие», «Когда перезвонить», «Комментарий».
-    Дата работы, администратор и выпуск читаются только из шапки «Сводки»:
-    без них поля остаются пустыми, и вызывающий код такие события не пишет.
-    Колонка «Канал» не читается: она хранится только в листе.
+    Разбор строк тот же, что у XLSX (`read_report`): `mark_key`, «Канал»,
+    «Следующее действие», «Когда перезвонить», «Комментарий». Дата работы,
+    администратор и выпуск читаются только из шапки «Сводки»: без них поля
+    остаются пустыми, и вызывающий код такие события не пишет.
     """
     company = _text(company_id)
     if not (company.isascii() and company.isdigit()):
@@ -887,6 +927,47 @@ def _row_work_date(row: ImportedRow) -> date | None:
         return None
 
 
+def _marks_lookup(path: Path | None) -> Callable[[str], dict[str, Any] | None]:
+    """Поиск сохранённой отметки `contact_marks` по `mark_key` с кэшем.
+
+    База может быть недоступна (нет файла, чужая схема) — тогда сверка
+    пропускается, импорт не падает: «нет данных» вместо догадки.
+    """
+    cache: dict[str, dict[str, Any] | None] = {}
+
+    def lookup(mark_key: str) -> dict[str, Any] | None:
+        key = str(mark_key or "").strip()
+        if not key:
+            return None
+        if key not in cache:
+            try:
+                cache[key] = ContactLogStore(path).get_mark(key)
+            except (ContactLogError, sqlite3.Error, OSError):
+                cache[key] = None
+        return cache[key]
+
+    return lookup
+
+
+def _channel_is_carried(
+    channel: str, day: date, previous: Mapping[str, Any] | None
+) -> bool:
+    """Канал перенесён из прошлого выпуска без изменений.
+
+    Сверка — с сохранённой отметкой `contact_marks` того же `mark_key`: канал
+    совпадает, а дата работы отметки другая (более ранняя). Такое значение —
+    перенос, а не новое касание: событие `contacted` не пишется. Новое
+    значение или изменённое даёт дату отметки, равную дате шапки.
+    """
+    if not previous:
+        return False
+    stored = str(previous.get("contact_status") or "").strip()
+    if stored != str(channel or "").strip():
+        return False
+    stored_day = str(previous.get("work_date") or "")[:10]
+    return bool(stored_day) and stored_day != day.isoformat()
+
+
 def _write_contact_events(
     imported: ReportImport,
     *,
@@ -901,12 +982,18 @@ def _write_contact_events(
     и поле остаётся пустым. Повторная загрузка того же `release_id` не сдвигает
     паузу 21 день и не создаёт дублей. «УДАЛИТЬ» в комментарии снимает события
     этого выпуска за дату.
+
+    «Канал» пишется в `contact_events.channel`, но только когда значение новое
+    или изменилось относительно сохранённого для этого `mark_key` в
+    `contact_marks`: перенесённый из прошлого выпуска канал касанием не
+    считается (см. `_channel_is_carried`).
     """
     report_day = imported.work_date
     admin_name = imported.admin_name if report_day is not None else ""
     by_day: dict[date, list[dict[str, Any]]] = {}
     deletions: dict[date, list[str]] = {}
     warnings: list[str] = []
+    marks = _marks_lookup(path)
     for row in imported.rows:
         day = report_day or _row_work_date(row)
         if day is None:
@@ -929,12 +1016,16 @@ def _write_contact_events(
             continue
         if not row.has_changes:
             continue
+        channel = row.contact_status or ""
+        if channel and _channel_is_carried(channel, day, marks(row.status_key)):
+            # Значение перенесено без изменений: это не новое касание.
+            channel = ""
         by_day.setdefault(day, []).append(
             {
                 "row_no": row.row_no,
                 "company_id": row.company_id or imported.company_id,
                 "client_key": key,
-                "contact_status": row.contact_status or "",
+                "contact_status": channel,
                 "next_action": row.next_action,
                 "do_not_disturb": row.do_not_disturb,
                 "callback_date": row.remind_at.date() if row.remind_at else None,
@@ -1120,8 +1211,9 @@ def contacted_pairs_from_reports(
 ) -> tuple[dict[tuple[str, str], date], tuple[str, ...]]:
     """Пары «клиент + направление», по которым администратор уже связался.
 
-    Читаются ответы администратора из уже сохранённых отчётов: «Как связались»
-    (WhatsApp/Telegram/звонок), «Когда перезвонить» и «Не беспокоить». Дата
+    Читаются ответы администратора из уже сохранённых отчётов: «Канал»
+    (Звонок/WhatsApp/Telegram/MAX/SMS), «Когда перезвонить» и «Не
+    беспокоить». Дата
     контакта — дата работы отчёта из имени файла: она не зависит от того, когда
     отчёт прочитан. `date.max` — «Не беспокоить»: пара закрыта без срока.
 

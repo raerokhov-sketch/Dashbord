@@ -138,7 +138,7 @@ def make_report(
             "Мастер": row.get("staff", "Айя Акбарали"),
             "Категория": row.get("category", CATEGORY),
             "Окно": row.get("window_text", ""),
-            "Как связались": row.get("contact", ""),
+            "Канал": row.get("contact", ""),
             "Следующее действие": row.get("action", ""),
             "Когда перезвонить": row.get("remind", ""),
             "Комментарий": row.get("comment", ""),

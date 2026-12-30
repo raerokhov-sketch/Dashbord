@@ -17,8 +17,8 @@
 * лист «Кого позвать»: строки 2–8 — свёрнутая группа пояснений (скрыта),
   шапка таблицы в строке 9, закрепление и автофильтр по ней; ширины столбцов
   фиксированы, длинные тексты переносятся;
-* защита листа без пароля: править можно только «Телефон», «Сообщение
-  клиенту», «Как связались», «Следующее действие», «Когда перезвонить» и
+* защита листа без пароля: править можно только «Телефон», «Канал»,
+  «Сообщение клиенту», «Следующее действие», «Когда перезвонить» и
   «Комментарий»; остальные ячейки, включая служебные, заблокированы;
 * на «Сводке» администратор выбирается из списка реестра филиала: ФИО видно,
   id хранится в скрытом поле и метаданных выпуска;
@@ -58,7 +58,6 @@ from dashboard.daily_report import (
     CALL_LINK_COLUMNS,
     CALL_NOTE,
     CALL_TECHNICAL_COLUMNS,
-    CONTACT_CHANNELS,
     CONTACT_DATE_NOTE,
     CONTACT_RULES_NOTE,
     DailyReport,
@@ -986,7 +985,6 @@ def _column_width(name: str) -> int:
         "Сегмент": 18,
         "Мастер": 22,
         "Окно": 18,
-        "Как связались": 16,
         "Следующее действие": 24,
         "Когда перезвонить": 18,
         "Комментарий": 40,
@@ -1000,46 +998,38 @@ def _add_admin_lists(
     header_row: int,
     last_row: int,
 ) -> None:
-    """Выпадающие списки для полей администратора."""
+    """Выпадающие списки и функциональные форматы для полей администратора.
+
+    Единый список каналов — у столбца «Канал» (``CALL_CHANNEL_CHOICES``):
+    пустое значение означает «не связались». «Телефон» — текстовый формат
+    (номер не превращается в число), «Когда перезвонить» — дата
+    ДД.ММ.ГГГГ с проверкой типа «дата».
+    """
     if last_row < header_row + 1:
         return
-    channels = DataValidation(
-        type="list",
-        formula1='"' + ",".join(CONTACT_CHANNELS) + '"',
-        allow_blank=True,
-        showDropDown=False,
-    )
-    channels.prompt = (
-        "Пустое значение означает «Не связались». WhatsApp/Telegram отмечают "
-        "после отправки, «звонок» — после состоявшегося разговора."
-    )
-    channels.promptTitle = "Как связались"
-    ws.add_data_validation(channels)
-    channel_column = column_of["Как связались"]
-    channels.add(
-        f"{get_column_letter(channel_column)}{header_row + 1}:"
-        f"{get_column_letter(channel_column)}{last_row}"
-    )
-
-    # «Канал» — выбор одного канала из короткого списка (пустое значение —
-    # канал не выбран). В Google Таблицах такой же список ставится через API.
-    open_column = column_of.get(CALL_CHANNEL_COLUMN)
-    if open_column is not None:
-        open_channel = DataValidation(
+    channel_column = column_of.get(CALL_CHANNEL_COLUMN)
+    if channel_column is not None:
+        channels = DataValidation(
             type="list",
             formula1='"' + ",".join(CALL_CHANNEL_CHOICES) + '"',
             allow_blank=True,
             showDropDown=False,
         )
-        open_channel.prompt = (
-            "Канал для столбца «Открыть»; пустое значение — канал не выбран."
+        channels.prompt = (
+            "Пустое значение означает «Не связались». WhatsApp, Telegram, MAX и "
+            "SMS отмечают после отправки, «Звонок» — после разговора."
         )
-        open_channel.promptTitle = CALL_CHANNEL_COLUMN
-        ws.add_data_validation(open_channel)
-        open_channel.add(
-            f"{get_column_letter(open_column)}{header_row + 1}:"
-            f"{get_column_letter(open_column)}{last_row}"
+        channels.promptTitle = CALL_CHANNEL_COLUMN
+        ws.add_data_validation(channels)
+        channels.add(
+            f"{get_column_letter(channel_column)}{header_row + 1}:"
+            f"{get_column_letter(channel_column)}{last_row}"
         )
+
+    phone_column = column_of.get("Телефон")
+    if phone_column is not None:
+        for row in range(header_row + 1, last_row + 1):
+            ws.cell(row=row, column=phone_column).number_format = "@"
 
     actions = DataValidation(
         type="list",
@@ -1086,7 +1076,7 @@ def _add_contact_hint(
 ) -> None:
     """Подсказки-комментарии на заголовках полей администратора."""
     hints = {
-        "Как связались": CONTACT_RULES_NOTE,
+        CALL_CHANNEL_COLUMN: CONTACT_RULES_NOTE,
         "Следующее действие": "Варианты: " + "; ".join(NEXT_ACTIONS) + ".",
         "Когда перезвонить": CONTACT_DATE_NOTE + " " + RECONCILE_LIMITS_NOTE,
         "Комментарий": IMPORT_NOTE,

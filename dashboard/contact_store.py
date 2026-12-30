@@ -68,6 +68,21 @@ CALLBACK_CLOSING_KINDS: frozenset[str] = frozenset(
     {KIND_CONTACTED, KIND_BOOKED, KIND_RESCHEDULED, KIND_REFUSED, KIND_DO_NOT_DISTURB}
 )
 
+# Виды канала касания: «звонок» и «сообщение». Коды — как в `contact_events`
+# и `contact_marks.contact_status`; подписи — как в столбце «Канал».
+CHANNEL_KIND_CALL = "звонок"
+CHANNEL_KIND_MESSAGE = "сообщение"
+_CHANNEL_CODES: dict[str, str] = {
+    "звонок": "call",
+    "call": "call",
+    "whatsapp": "whatsapp",
+    "telegram": "telegram",
+    "whatsapp_telegram": "whatsapp_telegram",
+    "whatsapp и telegram": "whatsapp_telegram",
+    "max": "max",
+    "sms": "sms",
+}
+
 # Источники события.
 SOURCE_REPORT = "report_import"
 SOURCE_UI = "ui"
@@ -1020,6 +1035,19 @@ def _action_kind(next_action: Any, do_not_disturb: Any) -> str | None:
     return None
 
 
+def channel_kind(channel: Any) -> str | None:
+    """Вид канала касания: «звонок», «сообщение» или ``None``.
+
+    Принимает и код (`call`, `whatsapp`, `telegram`, `whatsapp_telegram`,
+    `max`, `sms`), и значение столбца «Канал»; регистр не важен. Пустое или
+    неизвестное значение — ``None`` («нет данных»), а не догадка.
+    """
+    code = _CHANNEL_CODES.get(_text(channel).casefold())
+    if code is None:
+        return None
+    return CHANNEL_KIND_CALL if code == "call" else CHANNEL_KIND_MESSAGE
+
+
 def _report_row_events(
     row: Mapping[str, Any],
     *,
@@ -1033,6 +1061,12 @@ def _report_row_events(
     Возвращает пару «события, ключ клиента»; пустой список — строка ничего
     не меняет. Дата контакта — `work_date` отчёта (дата окна задачи), а не
     момент импорта, поэтому повторная загрузка не сдвигает паузу.
+
+    Заполненный «Канал» — касание (`contacted`), кроме случая «Перезвонить
+    клиенту»: там канал означает только попытку, пишется `callback` с датой,
+    пауза 21 день не включается и клиент возвращается в дату перезвона.
+    «Клиент перезвонит сам» остаётся контактом и без канала; «Не беспокоить»
+    не меняется.
     """
     row_no = _text(row.get("row_no")) or "?"
     raw_key = row.get("client_key")
@@ -1066,17 +1100,18 @@ def _report_row_events(
         "release_id": release_id,
     }
     events: list[dict[str, Any]] = []
-    if channel:
-        events.append({**common, "kind": KIND_CONTACTED})
     if kind is None:
+        if channel:
+            events.append({**common, "kind": KIND_CONTACTED})
         return events, key
     if kind == KIND_CALLBACK:
+        # «Перезвонить клиенту»: канал — только попытка, контактом не считается.
         events.append(
             {**common, "kind": KIND_CALLBACK, "callback_date": callback_day}
         )
     elif kind == KIND_CONTACTED:
-        if not channel:
-            events.append({**common, "kind": KIND_CONTACTED})
+        # «Клиент перезвонит сам»: контакт есть и без канала.
+        events.append({**common, "kind": KIND_CONTACTED})
     else:
         events.append({**common, "kind": kind})
     deduped: list[dict[str, Any]] = []
@@ -1190,11 +1225,12 @@ def import_report_rows(
 ) -> ImportedEvents:
     """Применить ответы администратора отчёта к `contact_events`.
 
-    Непустое «Как связались» и «Клиент перезвонит сам» — контакт (пауза 21
-    день); «Перезвонить клиенту» + дата — перезвон (без даты строка
-    отклоняется с предупреждением); «Не беспокоить» — бессрочный запрет.
-    Пустая ячейка ничего не меняет. Всё пишется одной транзакцией, повторная
-    загрузка того же `release_id` дублей не создаёт.
+    Непустой «Канал» и «Клиент перезвонит сам» — контакт (пауза 21 день);
+    «Перезвонить клиенту» + дата — перезвон, даже если «Канал» заполнен: это
+    попытка, а не касание (без даты строка отклоняется с предупреждением);
+    «Не беспокоить» — бессрочный запрет. Пустая ячейка ничего не меняет.
+    Всё пишется одной транзакцией, повторная загрузка того же `release_id`
+    дублей не создаёт.
     """
     day = _normalize_day(work_date, field_name="work_date")
     release = _text(release_id)

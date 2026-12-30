@@ -15,10 +15,10 @@ from dashboard.daily_report import (
     CALL_CHANNEL_CHOICES,
     CALL_CHANNEL_COLUMN,
     CALL_CHANNEL_LINK_COLUMNS,
+    CALL_CHANNEL_LINKS,
     CALL_LINK_COLUMNS,
     CALL_OPEN_COLUMN,
     CALL_OPEN_PROMPT,
-    CONTACT_CHANNELS,
     FORECAST_NOT_READY,
     NEXT_ACTIONS,
     NEXT_ACTION_NEW_STATE,
@@ -570,10 +570,11 @@ class CallRowTests(unittest.TestCase):
         )()
         values = call_row_values(report_stub, rows[0])
 
-        self.assertEqual(values["Как связались"], "")
+        self.assertEqual(values["Канал"], "")
         self.assertEqual(values["Следующее действие"], "")
         self.assertEqual(values["Когда перезвонить"], "")
         self.assertEqual(values["Комментарий"], "")
+        self.assertNotIn("Как связались", values)
         self.assertEqual(values["release_id"], "DR-1")
         self.assertEqual(values["schema_version"], 1)
 
@@ -585,7 +586,6 @@ class CallRowTests(unittest.TestCase):
             "Сообщение клиенту",
             "Категория",
             "Стадия",
-            "Как связались",
             "Следующее действие",
             "Когда перезвонить",
             "Комментарий",
@@ -595,12 +595,14 @@ class CallRowTests(unittest.TestCase):
             "mark_key",
         ):
             self.assertIn(name, header)
+        # Отдельного столбца «Как связались» больше нет: канал один — «Канал».
+        self.assertNotIn("Как связались", header)
 
     def test_link_columns_stand_next_to_the_phone(self) -> None:
         header = list(call_sheet_header())
 
         self.assertEqual(
-            header[:10],
+            header[:12],
             [
                 "№",
                 "Клиент",
@@ -609,25 +611,19 @@ class CallRowTests(unittest.TestCase):
                 CALL_OPEN_COLUMN,
                 *CALL_LINK_COLUMNS,
                 "Сообщение клиенту",
-            ],
-        )
-        # Существующие столбцы не переименованы и не переставлены.
-        self.assertEqual(
-            header[10:14], ["Категория", "Стадия", "Сегмент", "Мастер"]
-        )
-        self.assertEqual(header[14], "Окно")
-        self.assertEqual(
-            header[15:19],
-            [
-                "Как связались",
                 "Следующее действие",
                 "Когда перезвонить",
-                "Комментарий",
             ],
         )
-        self.assertEqual(header[19], "release_id")
+        # «Следующее действие» и «Когда перезвонить» — сразу после сообщения,
+        # остальные столбцы в прежнем порядке.
+        self.assertEqual(
+            header[12:18],
+            ["Категория", "Стадия", "Сегмент", "Мастер", "Окно", "Комментарий"],
+        )
+        self.assertEqual(header[18], "release_id")
         self.assertEqual(header[-1], "schema_version")
-        self.assertEqual(len(header), 32)
+        self.assertEqual(len(header), 31)
 
     def test_channel_column_is_empty_and_open_is_the_prompt(self) -> None:
         result = invite_result(window_card(others=(invitee(),)))
@@ -644,11 +640,20 @@ class CallRowTests(unittest.TestCase):
         header = list(call_sheet_header())
 
         self.assertEqual(
-            CALL_CHANNEL_CHOICES, ("WhatsApp", "Telegram", "Звонок", "SMS")
+            CALL_CHANNEL_CHOICES,
+            ("Звонок", "WhatsApp", "Telegram", "MAX", "SMS"),
         )
-        self.assertEqual(len(CALL_CHANNEL_CHOICES), len(CALL_CHANNEL_LINK_COLUMNS))
+        self.assertEqual(
+            CALL_CHANNEL_LINK_COLUMNS,
+            tuple(column for _, column in CALL_CHANNEL_LINKS),
+        )
+        linked = {name for name, _ in CALL_CHANNEL_LINKS}
+        self.assertTrue(linked <= set(CALL_CHANNEL_CHOICES))
         for name in CALL_CHANNEL_LINK_COLUMNS:
             self.assertIn(name, header)
+        # Канал без ссылки (MAX) список не ломает: он в выборе, но не в ссылках.
+        self.assertIn("MAX", CALL_CHANNEL_CHOICES)
+        self.assertNotIn("MAX", linked)
 
     def test_row_links_are_built_from_phone_and_message(self) -> None:
         result = invite_result(window_card(others=(invitee(),)))
@@ -689,7 +694,10 @@ class CallRowTests(unittest.TestCase):
 
 class SelectionListsTests(unittest.TestCase):
     def test_contact_choices_match_the_agreed_short_lists(self) -> None:
-        self.assertEqual(CONTACT_CHANNELS, ("WhatsApp", "Telegram", "звонок"))
+        self.assertEqual(
+            CALL_CHANNEL_CHOICES,
+            ("Звонок", "WhatsApp", "Telegram", "MAX", "SMS"),
+        )
         self.assertEqual(
             NEXT_ACTIONS,
             ("Перезвонить клиенту", "Клиент перезвонит сам", "Не беспокоить"),

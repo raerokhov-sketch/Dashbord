@@ -11,6 +11,7 @@ from urllib.parse import quote
 from dashboard.contact_store import (
     CallbackDue,
     ContactStoreError,
+    channel_kind,
     channel_link,
     exclusions,
     import_report_rows,
@@ -651,3 +652,121 @@ class ContactLinkTests(unittest.TestCase):
         self.assertGreater(len(encoded.encode("utf-8")), 1800)
         # Остальные каналы не меняются: у SMS текст остаётся в body.
         self.assertIn("?&body=", sms_link(self.PHONE, long_text))
+
+
+class ChannelKindTests(unittest.TestCase):
+    """Вид канала касания: «звонок», «сообщение» или «нет данных»."""
+
+    def test_call_is_a_call_and_messages_are_messages(self) -> None:
+        self.assertEqual(channel_kind("call"), "звонок")
+        self.assertEqual(channel_kind("звонок"), "звонок")
+        self.assertEqual(channel_kind("Звонок"), "звонок")
+        for value in (
+            "whatsapp",
+            "WhatsApp",
+            "telegram",
+            "whatsapp_telegram",
+            "max",
+            "MAX",
+            "sms",
+            "SMS",
+        ):
+            self.assertEqual(channel_kind(value), "сообщение", value)
+
+    def test_unknown_and_empty_channels_have_no_kind(self) -> None:
+        self.assertIsNone(channel_kind(""))
+        self.assertIsNone(channel_kind(None))
+        self.assertIsNone(channel_kind("почта"))
+
+
+class ChannelWithCallbackTests(ContactStoreCase):
+    """«Перезвонить клиенту» + «Канал» — попытка, а не контакт."""
+
+    CLIENT = "79859772762"
+    DAY = date(2026, 12, 10)
+    CALLBACK = date(2026, 12, 15)
+
+    def events(self) -> list[dict]:
+        import sqlite3
+
+        connection = sqlite3.connect(self.path)
+        connection.row_factory = sqlite3.Row
+        try:
+            rows = connection.execute(
+                "SELECT kind, channel, contacted_at, callback_date"
+                " FROM contact_events ORDER BY id"
+            ).fetchall()
+        finally:
+            connection.close()
+        return [dict(row) for row in rows]
+
+    def report_row(self, **overrides):
+        row = {
+            "row_no": 1,
+            "company_id": COMPANY,
+            "client_key": self.CLIENT,
+            "contact_status": "whatsapp",
+            "next_action": "Перезвонить клиенту",
+            "do_not_disturb": False,
+            "callback_date": self.CALLBACK,
+            "comment": "",
+            "category": HAIR,
+        }
+        row.update(overrides)
+        return row
+
+    def test_channel_with_callback_is_not_a_contact(self) -> None:
+        import_report_rows(
+            [self.report_row()],
+            work_date=self.DAY,
+            release_id="DR-78021-20261210-07",
+            path=self.path,
+        )
+
+        events = self.events()
+        self.assertEqual([item["kind"] for item in events], ["callback"])
+        self.assertEqual(events[0]["channel"], "whatsapp")
+        # Пауза 21 день не включена: клиент ждёт дату перезвона.
+        waiting = self.excluded(self.DAY)
+        self.assertEqual(waiting.reason(self.CLIENT), "ждём перезвона 15.12")
+        self.assertNotIn(self.CLIENT, waiting.paused)
+        # В дату перезвона клиент возвращается в список.
+        due = exclusions(COMPANY, self.CALLBACK, path=self.path)
+        self.assertIsNotNone(due.callback(self.CLIENT))
+
+    def test_client_calls_back_is_a_contact_without_channel(self) -> None:
+        import_report_rows(
+            [
+                self.report_row(
+                    contact_status="",
+                    next_action="Клиент перезвонит сам",
+                    callback_date=None,
+                )
+            ],
+            work_date=self.DAY,
+            release_id="DR-78021-20261210-08",
+            path=self.path,
+        )
+
+        events = self.events()
+        self.assertEqual([item["kind"] for item in events], ["contacted"])
+        self.assertEqual(events[0]["channel"], "")
+        self.assertIn(self.CLIENT, self.excluded(self.DAY).paused)
+
+    def test_channel_alone_is_a_contact(self) -> None:
+        import_report_rows(
+            [
+                self.report_row(
+                    contact_status="max", next_action="", callback_date=None
+                )
+            ],
+            work_date=self.DAY,
+            release_id="DR-78021-20261210-09",
+            path=self.path,
+        )
+
+        events = self.events()
+        self.assertEqual([item["kind"] for item in events], ["contacted"])
+        self.assertEqual(events[0]["channel"], "max")
+        self.assertTrue(self.excluded(self.DAY).excluded(self.CLIENT))
+

@@ -15,6 +15,8 @@ from dashboard.admin_registry import Administrator
 from dashboard.analytics import Appointment
 from dashboard.daily_report import (
     CALL_ADMIN_COLUMNS,
+    CALL_CHANNEL_CHOICES,
+    CALL_CHANNEL_COLUMN,
     CALL_TECHNICAL_COLUMNS,
     GanttRow,
     NO_DATA,
@@ -574,6 +576,31 @@ class WorkbookStructureTests(unittest.TestCase):
         self.assertIn("WhatsApp", joined)
         self.assertIn("Не беспокоить", joined)
 
+    def test_single_channel_list_and_functional_formats(self) -> None:
+        calls = self._call_sheet()
+        header = list(self._call_row(offset=0))
+        data_row = self._header_row() + 1
+        self.assertNotIn("Как связались", header)
+        rules = list(calls.data_validations.dataValidation)
+        channel_rule = next(
+            rule
+            for rule in rules
+            if rule.formula1 == '"' + ",".join(CALL_CHANNEL_CHOICES) + '"'
+        )
+        self.assertEqual(channel_rule.promptTitle, CALL_CHANNEL_COLUMN)
+        self.assertIn("SMS", channel_rule.formula1)
+        self.assertIn("MAX", channel_rule.formula1)
+        # Проверка данных типа «дата» для «Когда перезвонить» сохраняется.
+        self.assertTrue([rule for rule in rules if rule.type == "date"])
+        phone_cell = calls.cell(
+            row=data_row, column=header.index("Телефон") + 1
+        )
+        self.assertEqual(phone_cell.number_format, "@")
+        callback_cell = calls.cell(
+            row=data_row, column=header.index("Когда перезвонить") + 1
+        )
+        self.assertEqual(callback_cell.number_format, "DD.MM.YYYY")
+
     def test_release_and_task_ids_are_written_for_import(self) -> None:
         record = self._call_row()
         self.assertEqual(record["release_id"], "DR-78021-20261118-01")
@@ -636,11 +663,12 @@ class WorkbookStructureTests(unittest.TestCase):
             "Сегмент": 18,
             "Мастер": 22,
             "Окно": 18,
-            "Как связались": 16,
+            "Канал": 14,
             "Следующее действие": 24,
             "Когда перезвонить": 18,
             "Комментарий": 40,
         }
+        self.assertNotIn("Как связались", header)
         for name, width in expected.items():
             column = header.index(name) + 1
             letter = calls.cell(row=9, column=column).column_letter

@@ -18,7 +18,7 @@ from pathlib import Path
 from dashboard.admin_task import build_admin_task
 from dashboard.call_results import call_result_key
 from dashboard.daily_report import (
-    CONTACT_CHANNELS,
+    CALL_CHANNEL_CHOICES,
     CALL_TECHNICAL_COLUMNS,
     NEXT_ACTION_NEW_STATE,
     NEXT_ACTIONS,
@@ -165,7 +165,10 @@ class NoSecondImplementationTests(unittest.TestCase):
         self.assertNotIn(NEXT_ACTION_NEW_STATE, NEXT_ACTION_TO_RESULT)
 
     def test_short_lists_have_no_extra_fields(self) -> None:
-        self.assertEqual(CONTACT_CHANNELS, ("WhatsApp", "Telegram", "звонок"))
+        self.assertEqual(
+            CALL_CHANNEL_CHOICES,
+            ("Звонок", "WhatsApp", "Telegram", "MAX", "SMS"),
+        )
         self.assertEqual(len(NEXT_ACTIONS), 3)
 
 
@@ -220,15 +223,17 @@ class SheetStructureTests(unittest.TestCase):
         order = [
             header.index("Клиент"),
             header.index("Телефон"),
+            header.index("Канал"),
             header.index("Сообщение клиенту"),
-            header.index("Категория"),
-            header.index("Стадия"),
-            header.index("Как связались"),
             header.index("Следующее действие"),
             header.index("Когда перезвонить"),
+            header.index("Категория"),
+            header.index("Стадия"),
             header.index("Комментарий"),
         ]
         self.assertEqual(order, sorted(order))
+        # Отдельного столбца «Как связались» больше нет: канал один.
+        self.assertNotIn("Как связались", header)
 
     def test_client_appears_once_per_window(self) -> None:
         rows = build_call_rows(

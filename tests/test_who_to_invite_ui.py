@@ -2974,7 +2974,7 @@ class AdminStatusWidgetTests(WhoToInviteScreenTests):
                 {
                     "key": key,
                     "admin": {
-                        "Как связались": "WhatsApp",
+                        "Канал": "WhatsApp",
                         "Следующее действие": "Не беспокоить",
                     },
                 }

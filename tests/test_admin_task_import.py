@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from openpyxl import Workbook
 
@@ -26,6 +27,7 @@ from dashboard.admin_task_status import (
     load_status,
     update_status,
 )
+from dashboard.contact_log import ContactLogStore
 from dashboard.daily_report import call_sheet_header
 from dashboard.daily_report_xlsx import CALL_SHEET, SUMMARY_SHEET
 from dashboard.invite_marks import mark_key
@@ -72,7 +74,7 @@ def write_report(
             "task_id": task,
             "mark_key": row.get("key", status_key(client=client, company=company)),
             "company_id": company,
-            "Как связались": row.get("contact", ""),
+            "Канал": row.get("contact", ""),
             "Следующее действие": row.get("action", ""),
             "Когда перезвонить": row.get("remind", ""),
             "Комментарий": row.get("comment", ""),
@@ -498,7 +500,7 @@ def call_rows(
             "task_id": task,
             "mark_key": row.get("key") or branch_key(client, company=company),
             "company_id": company,
-            "Как связались": row.get("contact", ""),
+            "Канал": row.get("contact", ""),
             "Следующее действие": row.get("action", ""),
             "Когда перезвонить": row.get("remind", ""),
             "Комментарий": row.get("comment", ""),
@@ -716,6 +718,118 @@ class SummaryHeaderTests(unittest.TestCase):
 
         self.assertEqual(len(from_xlsx), 2)
         self.assertEqual(read_events(sheets_log), from_xlsx)
+
+
+class CarriedChannelTests(unittest.TestCase):
+    """«Канал», перенесённый из прошлого выпуска, — не новое касание.
+
+    Сверка идёт с `contact_marks` по тому же `mark_key`: то же значение с более
+    ранней датой — перенос, событие `contacted` не пишется. Новое или
+    изменённое значение даёт событие на дату шапки.
+    """
+
+    def setUp(self) -> None:
+        self._temporary_directory = tempfile.TemporaryDirectory()
+        root = Path(self._temporary_directory.name)
+        self.path = root / "report.xlsx"
+        self.status_path = root / "admin_task_status.json"
+        self.contact_log = ensure_test_path(root / "contact_events.sqlite3")
+        self.enterContext(forbid_production_store())
+
+    def tearDown(self) -> None:
+        self._temporary_directory.cleanup()
+
+    def _store_mark(self, *, channel: str, work_date: date) -> None:
+        ContactLogStore(self.contact_log).upsert_mark(
+            {
+                "mark_key": branch_key("79160000011"),
+                "company_id": BRANCH,
+                "work_date": work_date,
+                "release_id": "DR-183947-20261225-01",
+                "task_id": "daily-report-183947-20261225",
+                "imported_at": "2026-12-25T09:00:00+03:00",
+                "client_key": "79160000011",
+                "contact_status": channel,
+            }
+        )
+
+    def _import(self, day_text: str, release: str) -> Any:
+        write_report_with_header(
+            self.path,
+            [{"client": "79160000011", "contact": "WhatsApp"}],
+            header=summary_header(date_text=day_text, release=release),
+            release=release,
+        )
+        return import_report(
+            self.path,
+            company_id=BRANCH,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+
+    def test_carried_channel_on_next_day_is_not_a_new_contact(self) -> None:
+        self._store_mark(channel="whatsapp", work_date=date(2026, 12, 26))
+
+        outcome = self._import(
+            "27.12.2026 (воскресенье)", "DR-183947-20261227-01"
+        )
+
+        self.assertEqual(read_events(self.contact_log), [])
+        self.assertEqual(outcome.events_recorded, 0)
+
+    def test_changed_channel_gives_contact_on_header_date(self) -> None:
+        self._store_mark(channel="whatsapp", work_date=date(2026, 12, 26))
+
+        write_report_with_header(
+            self.path,
+            [{"client": "79160000011", "contact": "Telegram"}],
+            header=summary_header(
+                date_text="27.12.2026 (воскресенье)",
+                release="DR-183947-20261227-01",
+            ),
+            release="DR-183947-20261227-01",
+        )
+        import_report(
+            self.path,
+            company_id=BRANCH,
+            status_path=self.status_path,
+            now=NOW,
+            contact_log_path=self.contact_log,
+        )
+
+        events = read_events(self.contact_log)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["kind"], "contacted")
+        self.assertEqual(events[0]["channel"], "telegram")
+        self.assertEqual(events[0]["contacted_at"], "2026-12-27")
+
+    def test_legacy_contact_column_is_read_as_fallback(self) -> None:
+        # Резерв на один прогон: старый отчёт без «Канала», но с «Как связались».
+        header = [name for name in call_sheet_header() if name != "Канал"]
+        header.append("Как связались")
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = CALL_SHEET
+        sheet.append(header)
+        values = {
+            "Клиент": "Иван",
+            "Телефон": "79160000011",
+            "Мастер": "Анна",
+            "Категория": CATEGORY,
+            "release_id": REPORT_RELEASE,
+            "task_id": REPORT_TASK,
+            "mark_key": branch_key("79160000011"),
+            "company_id": BRANCH,
+            "Как связались": "Telegram",
+        }
+        sheet.append([values.get(name, "") for name in header])
+        workbook.save(self.path)
+
+        imported = read_report(self.path, company_id=BRANCH)
+
+        self.assertEqual(len(imported.rows), 1)
+        self.assertEqual(imported.rows[0].contact_status, "telegram")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,9 @@ from pathlib import Path
 
 from dashboard.admin_task_status import (
     CONTACT_CALL,
+    CONTACT_MAX,
+    CONTACT_SMS,
+    CONTACT_TITLES,
     CONTACT_TELEGRAM,
     CONTACT_WHATSAPP,
     DELIVERY_DELIVERED,
@@ -108,6 +111,18 @@ class AdminTaskStatusTests(unittest.TestCase):
         self.assertTrue(delivery_allowed(CONTACT_WHATSAPP))
         self.assertFalse(delivery_allowed(CONTACT_CALL))
         self.assertFalse(delivery_allowed(None))
+    def test_max_and_sms_are_known_contact_channels(self) -> None:
+        self.assertIn(CONTACT_MAX, CONTACT_TITLES)
+        self.assertIn(CONTACT_SMS, CONTACT_TITLES)
+        self.assertEqual(CONTACT_MAX, "max")
+        self.assertEqual(CONTACT_SMS, "sms")
+        update_status(self.path, status_key(), contact_status=CONTACT_MAX, now=NOW)
+        self.assertEqual(load_status(self.path)[status_key()].contact_status, "max")
+        # Доставка по-прежнему только у WhatsApp/Telegram.
+        self.assertFalse(delivery_allowed(CONTACT_MAX))
+        self.assertFalse(delivery_allowed(CONTACT_SMS))
+
+
 
     def test_unknown_contact_is_rejected(self) -> None:
         with self.assertRaises(AdminTaskStatusError):

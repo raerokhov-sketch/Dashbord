@@ -413,7 +413,7 @@ class SheetCompositionTests(TemporaryStoreTestCase):
         )
         self.assertEqual(list(grid[header_index + 1])[: len(headers)], expected)
         self.assertEqual(
-            headers[:19],
+            headers[:18],
             [
                 "№",
                 "Клиент",
@@ -425,20 +425,21 @@ class SheetCompositionTests(TemporaryStoreTestCase):
                 "SMS",
                 TELEGRAM_COLUMN,
                 "Сообщение клиенту",
+                "Следующее действие",
+                "Когда перезвонить",
                 "Категория",
                 "Стадия",
                 "Сегмент",
                 "Мастер",
                 "Окно",
-                "Как связались",
-                "Следующее действие",
-                "Когда перезвонить",
                 "Комментарий",
             ],
         )
-        self.assertEqual(headers[19], "release_id")
+        # Отдельного столбца «Как связались» больше нет: канал один — «Канал».
+        self.assertNotIn("Как связались", headers)
+        self.assertEqual(headers[18], "release_id")
         self.assertEqual(headers[-1], "schema_version")
-        self.assertEqual(len(headers), 32)
+        self.assertEqual(len(headers), 31)
     def test_excel_and_google_use_the_same_call_columns(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = FakeSheetsClient()
@@ -513,7 +514,7 @@ class RepeatRunTests(TemporaryStoreTestCase):
         grid = client.sheets[CALL_SHEET]
         header_index = _find_row_index(grid, headers)
         data_index = header_index + 1
-        admin_channel = headers.index("Как связались")
+        admin_channel = headers.index(CALL_CHANNEL_COLUMN)
         admin_comment = headers.index("Комментарий")
         client_cell = headers.index("Клиент")
         grid[data_index][admin_channel] = "WhatsApp"
@@ -644,7 +645,7 @@ class RepeatRunTests(TemporaryStoreTestCase):
         grid = client.sheets[CALL_SHEET]
         header_index = _find_row_index(grid, headers)
         row = grid[header_index + 1]
-        row[headers.index("Как связались")] = "WhatsApp"
+        row[headers.index(CALL_CHANNEL_COLUMN)] = "WhatsApp"
         row[headers.index("Следующее действие")] = "Перезвонить клиенту"
         row[headers.index("Комментарий")] = "просил перезвонить"
         # Тот же клиент, но у строки сменился mark_key (другое окно).
@@ -659,7 +660,7 @@ class RepeatRunTests(TemporaryStoreTestCase):
         row = grid[header_index + 1]
         self.assertEqual(row[headers.index("mark_key")], "mk-new")
         self.assertEqual(row[headers.index("Клиент")], "Анна")
-        self.assertEqual(row[headers.index("Как связались")], "WhatsApp")
+        self.assertEqual(row[headers.index(CALL_CHANNEL_COLUMN)], "WhatsApp")
         self.assertEqual(
             row[headers.index("Следующее действие")], "Перезвонить клиенту"
         )
@@ -689,7 +690,7 @@ class RepeatRunTests(TemporaryStoreTestCase):
         legacy_row[headers.index("Клиент")] = "Старый клиент"
         legacy_row[headers.index("client_key")] = "79001112233"
         legacy_row[headers.index("mark_key")] = "mk-legacy"
-        legacy_row[headers.index("Как связались")] = "Telegram"
+        legacy_row[headers.index(CALL_CHANNEL_COLUMN)] = "Telegram"
         legacy_row[headers.index("Комментарий")] = "старая отметка"
         client = FakeSheetsClient(
             {
@@ -734,7 +735,7 @@ class RepeatRunTests(TemporaryStoreTestCase):
         header_index = _find_row_index(calls, headers)
         row = calls[header_index + 1]
         self.assertEqual(row[headers.index("Клиент")], "Анна")
-        self.assertEqual(row[headers.index("Как связались")], "Telegram")
+        self.assertEqual(row[headers.index(CALL_CHANNEL_COLUMN)], "Telegram")
         self.assertEqual(row[headers.index("Комментарий")], "старая отметка")
 
     def test_write_logs_clear_update_and_api_answers(self) -> None:
@@ -847,7 +848,7 @@ def _block_client(report: DailyReport) -> FakeSheetsClient:
     marked[headers.index("mark_key")] = "mk-1"
     marked[headers.index("client_key")] = "79001112233"
     marked[headers.index("company_id")] = COMPANY
-    marked[headers.index("Как связались")] = "звонок"
+    marked[headers.index(CALL_CHANNEL_COLUMN)] = "звонок"
     rows = [
         [CALL_TITLE],
         ["Дата работы", "18.11.2026"],
@@ -1424,7 +1425,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
     def test_marks_from_sheet_are_stored_in_sqlite_before_cleaning(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = _flat_client(report)
-        _set_cell(client, 1, "Как связались", "WhatsApp")
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "WhatsApp")
         _set_cell(client, 1, "Комментарий", "перезвонить утром")
 
         synced = read_call_sheet_marks(
@@ -1446,7 +1447,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
     def test_empty_sheet_cell_does_not_erase_saved_mark(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = _flat_client(report)
-        _set_cell(client, 1, "Как связались", "Telegram")
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "Telegram")
         _set_cell(client, 1, "Следующее действие", "перезвонить")
         read_call_sheet_marks(
             client,
@@ -1455,7 +1456,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
             work_date=DAY,
         )
 
-        _set_cell(client, 1, "Как связались", "")
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "")
         _set_cell(client, 1, "Следующее действие", "")
         read_call_sheet_marks(
             client,
@@ -1585,7 +1586,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
         report = _minimal_report(calls=(_call(),))
         client = _flat_client(report)
         _set_cell(client, 1, "mark_key", "")
-        _set_cell(client, 1, "Как связались", "звонок")
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "звонок")
 
         with self.assertRaises(DailyReportSheetsError) as caught:
             read_call_sheet_marks(
@@ -1619,7 +1620,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
         report = _minimal_report(calls=(_call(),))
         client = _legacy_flat_client(report)
         headers = list(call_sheet_header())
-        client.sheets[CALL_SHEET][1][headers.index("Как связались")] = "звонок"
+        client.sheets[CALL_SHEET][1][headers.index(CALL_CHANNEL_COLUMN)] = "звонок"
 
         synced = read_call_sheet_marks(
             client,
@@ -1638,7 +1639,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
     def test_marks_are_read_from_new_layout_header_in_row_nine(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = _flat_client(report)
-        _set_cell(client, 1, "Как связались", "WhatsApp")
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "WhatsApp")
 
         synced = read_call_sheet_marks(
             client,
@@ -1656,7 +1657,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
     def test_link_columns_do_not_hide_marks(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = _flat_client(report)
-        _set_cell(client, 1, "Как связались", "WhatsApp")
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "WhatsApp")
         _set_cell(client, 1, "Комментарий", "пометка")
 
         synced = read_call_sheet_marks(
@@ -1716,7 +1717,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
             report, client=client, contact_store=self.contact_store
         )
 
-        self.assertEqual(len(headers), 32)
+        self.assertEqual(len(headers), 31)
         self.assertEqual(plan.header_range, f"A1:{last_column}{CALL_HEADER_ROW}")
         self.assertEqual(
             plan.data_range,
@@ -1763,7 +1764,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
         headers = [name for name in call_sheet_header() if name != "client_key"]
         row = [""] * len(headers)
         row[0] = "Анна"
-        row[headers.index("Как связались")] = "звонок"
+        row[headers.index(CALL_CHANNEL_COLUMN)] = "звонок"
         client = FakeSheetsClient({CALL_SHEET: [headers, row]})
 
         with self.assertRaises(DailyReportSheetsError) as caught:
@@ -1781,7 +1782,7 @@ class DailyCycleTests(TemporaryStoreTestCase):
     def test_not_saved_marks_stop_before_cleaning(self) -> None:
         report = _minimal_report(calls=(_call(),))
         client = _flat_client(report)
-        _set_cell(client, 1, "Как связались", "WhatsApp")
+        _set_cell(client, 1, CALL_CHANNEL_COLUMN, "WhatsApp")
 
         with self.assertRaises(DailyReportSheetsError) as caught:
             read_call_sheet_marks(
@@ -2200,7 +2201,6 @@ class CallChannelTests(TemporaryStoreTestCase):
         )
         client = _flat_client(report)
         _set_cell(client, 1, CALL_CHANNEL_COLUMN, "WhatsApp")
-        _set_cell(client, 1, "Как связались", "WhatsApp")
         synced = read_call_sheet_marks(
             client,
             contact_store=self.contact_store,
@@ -2267,8 +2267,8 @@ class CallChannelTests(TemporaryStoreTestCase):
             company_id=COMPANY,
             sheet=CALL_SHEET,
             rows_read=len(before),
-            marks_read=1,
-            marks_stored=1,
+            marks_read=2,
+            marks_stored=2,
         )
 
         with self.assertRaises(DailyReportSheetsError):
@@ -2302,6 +2302,39 @@ class CallChannelTests(TemporaryStoreTestCase):
         self.assertEqual(client.cleared, [])
         self.assertEqual(client.writes, [])
         self.assertEqual(client.batches, [])
+
+    def test_functional_formats_for_phone_and_callback_date(self) -> None:
+        report = _minimal_report(calls=(_call(),))
+        client = _flat_client(report)
+        headers = list(call_sheet_header())
+
+        rewrite_call_sheet(
+            report, client=client, contact_store=self.contact_store
+        )
+
+        cells = [
+            item["repeatCell"]
+            for item in client.requests
+            if "repeatCell" in item
+        ]
+        by_column = {
+            cell["range"]["startColumnIndex"]: cell
+            for cell in cells
+            if cell["fields"] == "userEnteredFormat.numberFormat"
+        }
+        phone = by_column[headers.index("Телефон")]
+        self.assertEqual(
+            phone["cell"]["userEnteredFormat"]["numberFormat"],
+            {"type": "TEXT", "pattern": "@"},
+        )
+        callback = by_column[headers.index("Когда перезвонить")]
+        self.assertEqual(
+            callback["cell"]["userEnteredFormat"]["numberFormat"]["type"],
+            "DATE",
+        )
+        self.assertEqual(
+            callback["range"]["startRowIndex"], CALL_DATA_START_ROW - 1
+        )
 
     def test_block_layout_gets_formula_and_channel_too(self) -> None:
         report = _minimal_report(calls=(_call(),))
@@ -2385,7 +2418,7 @@ def _task_call_rows(
             "task_id": "daily-report-183947-20261226",
             "mark_key": _task_mark_key(client),
             "company_id": HEADER_BRANCH,
-            CALL_CHANNEL_COLUMN: "Что-то своё",
+            CALL_CHANNEL_COLUMN: "",
             **mark,
         }
         grid.append([values.get(name, "") for name in headers])
@@ -2432,7 +2465,7 @@ class SheetReportImportTests(TemporaryStoreTestCase):
                 CALL_SHEET: (
                     _task_call_rows(
                         {
-                            "79160000011": {"Как связались": "WhatsApp"},
+                            "79160000011": {CALL_CHANNEL_COLUMN: "WhatsApp"},
                             "79160000012": {},
                         }
                     )
@@ -2462,7 +2495,8 @@ class SheetReportImportTests(TemporaryStoreTestCase):
         self.assertEqual(imported.task_id, "daily-report-183947-20261226")
         self.assertEqual(len(imported.rows), 2)
         self.assertEqual(imported.rows[0].contact_status, "whatsapp")
-        # «Канал» — только лист: в структуру импорта он не попадает.
+        # «Канал» — источник касания: он и есть contact_status строки.
+        self.assertEqual(CALL_CHANNEL_COLUMN, "Канал")
         self.assertFalse(hasattr(imported.rows[0], "channel"))
 
     def test_google_header_layout_is_read_too(self) -> None:

@@ -38,12 +38,16 @@ CONTACT_CALL = "call"
 CONTACT_WHATSAPP = "whatsapp"
 CONTACT_TELEGRAM = "telegram"
 CONTACT_WHATSAPP_TELEGRAM = "whatsapp_telegram"
+CONTACT_MAX = "max"
+CONTACT_SMS = "sms"
 
 CONTACT_TITLES = {
     CONTACT_CALL: "Позвонил",
     CONTACT_WHATSAPP: "Отправил WhatsApp",
     CONTACT_TELEGRAM: "Отправил Telegram",
     CONTACT_WHATSAPP_TELEGRAM: "Отправил WhatsApp и Telegram",
+    CONTACT_MAX: "Отправил MAX",
+    CONTACT_SMS: "Отправил SMS",
 }
 
 CONTACT_CHOICES: tuple[tuple[str, str], ...] = tuple(CONTACT_TITLES.items())
@@ -538,6 +542,8 @@ def clear_status(
 __all__ = [
     "CONTACT_CALL",
     "CONTACT_CHOICES",
+    "CONTACT_MAX",
+    "CONTACT_SMS",
     "CONTACT_TELEGRAM",
     "CONTACT_TITLES",
     "CONTACT_WHATSAPP",

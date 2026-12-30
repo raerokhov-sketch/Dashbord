@@ -822,7 +822,7 @@ def _cycle_sheet() -> dict[str, list[list[str]]]:
         "client_key": "79001112233",
         "company_id": "78021",
         "Клиент": "Анна",
-        "Как связались": "WhatsApp",
+        "Канал": "WhatsApp",
         "Комментарий": "перезвонить утром",
     }.items():
         row[headers.index(name)] = value
@@ -1272,7 +1272,7 @@ class DailyCycleGoogleWriteTests(unittest.TestCase):
                 "company_id": "78021",
                 "Клиент": "Анна",
                 "Телефон": "79001112233",
-                "Как связались": "WhatsApp",
+                "Канал": "WhatsApp",
             }.items():
                 data[headers.index(name)] = value
             sheets = dict(_cycle_sheet())

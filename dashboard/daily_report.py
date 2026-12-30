@@ -103,10 +103,10 @@ CALL_NOTE = (
     "существующий приоритет подбора; эти поля не смешиваются."
 )
 CONTACT_RULES_NOTE = (
-    "Пустое «Как связались» означает «Не связались». WhatsApp/Telegram "
+    "Пустой «Канал» означает «Не связались». WhatsApp, Telegram, MAX и SMS "
     "отмечают после отправки сообщения, «Звонок» — после состоявшегося "
-    "разговора. Не дозвонились — поле остаётся пустым, об этом пишут в "
-    "комментарии."
+    "разговора. SMS — только отметка: номер копируют вручную. Не "
+    "дозвонились — поле остаётся пустым, об этом пишут в комментарии."
 )
 CONTACT_DATE_NOTE = (
     "Дата контакта берётся из шапки отчёта. Точное время контакта не "
@@ -136,7 +136,6 @@ class DailyReportError(Exception):
 
 
 # Готовые значения для выпадающих списков администратора.
-CONTACT_CHANNELS: tuple[str, ...] = ("WhatsApp", "Telegram", "звонок")
 NEXT_ACTIONS: tuple[str, ...] = (
     "Перезвонить клиенту",
     "Клиент перезвонит сам",
@@ -920,14 +919,25 @@ CALL_LINK_COLUMNS = (
 
 # Один видимый выбор канала вместо четырёх ссылок: «Канал» — отметка
 # администратора (выпадающий список, по умолчанию пусто), «Открыть» — формула
-# листа (в Excel — текст-подсказка).
+# листа (в Excel — текст-подсказка). Это единственный столбец канала касания:
+# его значение уходит в `contact_marks.contact_status` и в
+# `contact_events.channel` (коды call/whatsapp/telegram/whatsapp_telegram/
+# max/sms), пустой «Канал» — «не связались».
 CALL_CHANNEL_COLUMN = "Канал"
 CALL_OPEN_COLUMN = "Открыть"
 CALL_OPEN_PROMPT = "Выберите канал"
-CALL_CHANNEL_CHOICES = ("WhatsApp", "Telegram", "Звонок", "SMS")
-# Скрытый столбец со ссылкой для каждого канала из `CALL_CHANNEL_CHOICES`
-# (порядок общий: формула ищет канал и берёт ссылку по той же позиции).
-CALL_CHANNEL_LINK_COLUMNS = ("WhatsApp", TELEGRAM_COLUMN, "Позвонить", "SMS")
+# Единый список каналов для выпадающих списков и Excel, и Google Таблиц.
+CALL_CHANNEL_CHOICES = ("Звонок", "WhatsApp", "Telegram", "MAX", "SMS")
+# Каналы со скрытым столбцом-ссылкой: канал → столбец. Остальные каналы
+# (`CALL_PLAIN_CHANNELS` в `daily_report_sheets`) показывают номер для
+# копирования: прямой ссылки для них нет.
+CALL_CHANNEL_LINKS: tuple[tuple[str, str], ...] = (
+    ("WhatsApp", "WhatsApp"),
+    ("Telegram", TELEGRAM_COLUMN),
+    ("Звонок", "Позвонить"),
+    ("SMS", "SMS"),
+)
+CALL_CHANNEL_LINK_COLUMNS = tuple(column for _, column in CALL_CHANNEL_LINKS)
 
 CALL_SYSTEM_COLUMNS = (
     "№",
@@ -944,11 +954,12 @@ CALL_SYSTEM_COLUMNS = (
     "Окно",
 )
 CALL_ADMIN_COLUMNS = (
-    "Как связались",
     "Следующее действие",
     "Когда перезвонить",
     "Комментарий",
 )
+# Администраторские столбцы, которые стоят сразу после «Сообщение клиенту».
+CALL_AFTER_MESSAGE_COLUMNS = ("Следующее действие", "Когда перезвонить")
 CALL_TECHNICAL_COLUMNS = (
     "release_id",
     "task_id",
@@ -967,10 +978,19 @@ CALL_TECHNICAL_COLUMNS = (
 
 
 def call_sheet_header() -> tuple[str, ...]:
-    """Полная строка заголовков листа «Кого позвать»."""
+    """Полная строка заголовков листа «Кого позвать».
+
+    «Следующее действие» и «Когда перезвонить» стоят сразу после «Сообщение
+    клиенту»: администратор заполняет их рядом с текстом сообщения. Остальные
+    столбцы — в прежнем порядке, «Комментарий» замыкает видимые.
+    """
+    system = list(CALL_SYSTEM_COLUMNS)
+    anchor = system.index("Сообщение клиенту") + 1
     return (
-        *CALL_SYSTEM_COLUMNS,
-        *CALL_ADMIN_COLUMNS,
+        *system[:anchor],
+        *CALL_AFTER_MESSAGE_COLUMNS,
+        *system[anchor:],
+        "Комментарий",
         *CALL_TECHNICAL_COLUMNS,
     )
 
@@ -1002,7 +1022,7 @@ def call_row_values(report: DailyReport, row: CallRow) -> dict[str, Any]:
         "Мастер": row.staff_name,
         "Окно": row.window_text,
         # Поля администратора в выпуске пустые: заполняет администратор.
-        "Как связались": "",
+        # «Канал» — единственная отметка канала касания, пустая в выпуске.
         "Следующее действие": "",
         "Когда перезвонить": "",
         "Комментарий": "",
