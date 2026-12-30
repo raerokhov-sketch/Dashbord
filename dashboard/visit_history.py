@@ -8,6 +8,17 @@
 `record_id`, `client_id`, мастер, дата/время, услуги с количеством и статус.
 Телефоны, переписки и имена клиентов не сохраняются.
 
+Для отчёта по администраторам рядом хранятся момент создания записи
+(`created_at` из `create_date`), автор записи (`created_user_id`), сумма записи
+(`cost`), сумма к оплате (`cost_to_pay`) и флаг удаления (`deleted`). Момент
+создания, автор, `cost_to_pay` и флаг — сырые значения ответа API без
+пересчёта; отсутствующее поле остаётся `NULL` («нет данных»), а не нулём.
+`GET /records` не отдаёт денег на уровне записи (ключа `cost` в ответе нет),
+деньги лежат только в `services[]`, поэтому `cost` считается тем же правилом,
+что и в «Сводке» (`records_check._record_amount`): поле записи (`cost`,
+`amount`, `total_cost`), иначе сумма по услугам (`cost_to_pay`, а если его нет —
+`cost`). Запись без денег и без услуг с деньгами — `NULL`, не ноль.
+
 Ключ записи — строго «`company_id` + `record_id`»: одинаковый `record_id`
 в разных филиалах — разные записи. Повторная загрузка обновляет строку и
 подхватывает изменение статуса, дублей не создаёт.
@@ -44,7 +55,12 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from dashboard.analytics import _date_time, _service_amount, _service_rows
 from dashboard.branch_settings import default_branch_settings_path
-from dashboard.records_check import _record_status, technical_staff_ids
+from dashboard.records_check import (
+    _money,
+    _record_amount,
+    _record_status,
+    technical_staff_ids,
+)
 from dashboard.service_timings import normalize_identifier
 
 
@@ -120,6 +136,11 @@ SCHEMA_STATEMENTS = (
         status TEXT NOT NULL,
         services TEXT NOT NULL,
         is_technical INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT,
+        created_user_id INTEGER,
+        cost REAL,
+        cost_to_pay REAL,
+        deleted INTEGER,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (company_id, record_id)
     )
@@ -379,6 +400,57 @@ def _service_details(record: dict[str, Any]) -> list[dict[str, Any]]:
     return services
 
 
+def _record_cost(record: dict[str, Any]) -> float | None:
+    """Сумма записи для отчёта: то же правило, что и в «Сводке».
+
+    ``GET /records`` отдаёт деньги только внутри ``services[]`` (``cost_to_pay``,
+    ``cost``), поэтому сумма записи — поле записи, если API его вернул, иначе
+    сумма по услугам. Запись без денег и без услуг с деньгами — ``None``
+    («нет данных»), а не ноль.
+    """
+    return _record_amount(record, _service_rows(record))
+
+
+def _created_at(record: dict[str, Any]) -> str | None:
+    """Момент создания записи (`create_date`) в ISO; нет поля — ``None``.
+
+    Значение сохраняется как пришло от API, без пересчёта: распознанная дата
+    приводится к ISO (`2026-12-12T19:27:41+03:00`), нераспознанный текст
+    остаётся текстом, чтобы не терять данные. Отсутствие поля — «нет данных»,
+    а не выдуманное значение.
+    """
+    text = str(record.get("create_date") or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text).isoformat()
+    except ValueError:
+        return text
+
+
+def _integer_or_none(value: Any) -> int | None:
+    """Целое из сырого поля; ``0`` — значимое значение, а не «нет данных»."""
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _deleted_flag(record: dict[str, Any]) -> int | None:
+    """Флаг удаления 0/1; поля нет в ответе — «нет данных» (``None``)."""
+    if "deleted" not in record and "is_deleted" not in record:
+        return None
+    value = record.get("deleted", record.get("is_deleted"))
+    text = str(value).strip().lower()
+    if value is True or text in {"1", "true", "yes"}:
+        return 1
+    if value is False or value is None or text in {"", "0", "false", "no"}:
+        return 0
+    return None
+
+
 def normalize_visit_record(
     record: dict[str, Any],
     company_id: str,
@@ -442,6 +514,14 @@ def normalize_visit_record(
         "services": _service_details(record),
         "is_technical": staff_id is not None
         and staff_id in technical_staff_ids(staff),
+        # Сырые значения момента создания записи, автора, `cost_to_pay` и флага:
+        # без пересчёта, отсутствующее поле — NULL, а не ноль. Сумма записи
+        # `cost` считается из `services[]`, если API не вернул поле записи.
+        "created_at": _created_at(record),
+        "created_user_id": _integer_or_none(record.get("created_user_id")),
+        "cost": _record_cost(record),
+        "cost_to_pay": _money(record.get("cost_to_pay")),
+        "deleted": _deleted_flag(record),
     }
 
 
@@ -793,8 +873,11 @@ class VisitHistoryStore:
                                 " company_title, client_id, client_key, client_name,"
                                 " staff_id, staff_name, starts_at,"
                                 " starts_date, attendance, status, services, is_technical,"
+                                " created_at, created_user_id, cost, cost_to_pay,"
+                                " deleted,"
                                 " updated_at)"
-                                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,"
+                                " ?, ?, ?, ?, ?, ?)"
                                 " ON CONFLICT(company_id, record_id) DO UPDATE SET"
                                 " company_title = excluded.company_title,"
                                 " client_id = excluded.client_id,"
@@ -808,6 +891,19 @@ class VisitHistoryStore:
                                 " status = excluded.status,"
                                 " services = excluded.services,"
                                 " is_technical = excluded.is_technical,"
+                                # Новые поля не затирают уже известные значения,
+                                # если API их не прислал: старая строка
+                                # дозаполняется при перезагрузке истории.
+                                " created_at = COALESCE(excluded.created_at,"
+                                " visit_history_records.created_at),"
+                                " created_user_id = COALESCE(excluded.created_user_id,"
+                                " visit_history_records.created_user_id),"
+                                " cost = COALESCE(excluded.cost,"
+                                " visit_history_records.cost),"
+                                " cost_to_pay = COALESCE(excluded.cost_to_pay,"
+                                " visit_history_records.cost_to_pay),"
+                                " deleted = COALESCE(excluded.deleted,"
+                                " visit_history_records.deleted),"
                                 " updated_at = excluded.updated_at",
                                 (
                                     record["company_id"],
@@ -828,6 +924,11 @@ class VisitHistoryStore:
                         sort_keys=True,
                     ),
                     int(bool(record["is_technical"])),
+                    record.get("created_at"),
+                    record.get("created_user_id"),
+                    record.get("cost"),
+                    record.get("cost_to_pay"),
+                    record.get("deleted"),
                     updated_at,
                 ),
             )
@@ -1765,6 +1866,29 @@ class VisitHistoryStore:
             connection.execute(
                 "ALTER TABLE visit_history_records"
                 " ADD COLUMN client_name TEXT NOT NULL DEFAULT ''"
+            )
+        # Момент создания записи и деньги: колонки добавлены аддитивно для
+        # отчёта по администраторам. У старых строк значения остаются NULL
+        # («нет данных»), пока история не загружена заново.
+        if "created_at" not in record_columns:
+            connection.execute(
+                "ALTER TABLE visit_history_records ADD COLUMN created_at TEXT"
+            )
+        if "created_user_id" not in record_columns:
+            connection.execute(
+                "ALTER TABLE visit_history_records ADD COLUMN created_user_id INTEGER"
+            )
+        if "cost" not in record_columns:
+            connection.execute(
+                "ALTER TABLE visit_history_records ADD COLUMN cost REAL"
+            )
+        if "cost_to_pay" not in record_columns:
+            connection.execute(
+                "ALTER TABLE visit_history_records ADD COLUMN cost_to_pay REAL"
+            )
+        if "deleted" not in record_columns:
+            connection.execute(
+                "ALTER TABLE visit_history_records ADD COLUMN deleted INTEGER"
             )
 
     @staticmethod
