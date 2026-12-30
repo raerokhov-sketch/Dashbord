@@ -227,6 +227,13 @@ SUMMARY_CHART_TITLE = "Загрузка мастеров за день, %"
 SUMMARY_CHART_COLUMNS = ("Мастер", "Загрузка, %")
 SUMMARY_CHART_WIDTH_PX = 600
 SUMMARY_CHART_HEIGHT_PX = 320
+# Служебные строки диаграммы скрываются (`hiddenByUser`), а диаграмма по
+# умолчанию скрытые строки не читает: без явного SHOW_ALL источник пуст и
+# столбцы не рисуются. Поэтому стратегия задаётся в `ChartSpec` всегда.
+SUMMARY_CHART_HIDDEN_STRATEGY = "SHOW_ALL"
+# Мастеров с подтверждённой сменой нет — вместо диаграммы в лист пишется
+# строка «нет данных», а не пустое место.
+SUMMARY_CHART_EMPTY_NOTE = "нет данных: нет мастеров с подтверждённой сменой"
 
 # Отметки администратора в таблице ↔ коды в SQLite (`contact_marks`).
 _SHEET_TO_DB_CONTACT = {
@@ -1541,6 +1548,9 @@ def _summary_chart_request(
             "chart": {
                 "spec": {
                     "title": SUMMARY_CHART_TITLE,
+                    # Без SHOW_ALL диаграмма пропускает скрытые строки блока
+                    # и остаётся пустой.
+                    "hiddenDimensionStrategy": SUMMARY_CHART_HIDDEN_STRATEGY,
                     "basicChart": {
                         "chartType": "COLUMN",
                         "legendPosition": "NO_LEGEND",
@@ -1604,6 +1614,7 @@ def apply_summary_chart(
     block_start_row: int,
     anchor_row: int,
     anchor_column: int,
+    note_row: int | None = None,
     log: Callable[[str], None] | None = None,
 ) -> bool:
     """Диаграмма загрузки мастеров на листе «Сводка».
@@ -1611,8 +1622,12 @@ def apply_summary_chart(
     Прежние диаграммы листа удаляются (`deleteEmbeddedObject`), затем
     создаётся одна: повторный запуск не оставляет двух версий. Источник —
     служебный блок строк (мастер и числовая загрузка), сами эти строки
-    скрываются. Если мастеров с рассчитанной загрузкой нет, диаграмма не
-    строится, а старые всё равно удаляются. Ошибка Google API превращается в
+    скрываются, а в `ChartSpec` задаётся `hiddenDimensionStrategy = SHOW_ALL`:
+    без неё диаграмма пропускает скрытые строки и остаётся пустой. Если
+    мастеров с рассчитанной загрузкой нет, диаграмма не строится, старые
+    всё равно удаляются, а строка «нет данных» (`note_row`, её пишет
+    `rewrite_summary_sheet`) показывается — ряд не остаётся скрытым с
+    прошлого запуска. Ошибка Google API превращается в
     `DailyReportSheetsError` — в цикле это код возврата 4.
     """
     title = str(sheet or "").strip()
@@ -1642,12 +1657,31 @@ def apply_summary_chart(
     removed = len(requests)
     rows = _summary_chart_rows(report)
     if not rows:
+        if note_row is not None:
+            # Строка «нет данных» могла остаться скрытой с прошлого запуска,
+            # когда на этом месте был служебный блок диаграммы: показываем её.
+            requests.append(
+                {
+                    "updateDimensionProperties": {
+                        "range": {
+                            "sheetId": request_sheet_id,
+                            "dimension": "ROWS",
+                            "startIndex": int(note_row),
+                            "endIndex": int(note_row) + 1,
+                        },
+                        "properties": {"hiddenByUser": False},
+                        "fields": "hiddenByUser",
+                    }
+                }
+            )
         if requests:
             batch(requests)
         if log is not None:
             log(
-                f"лист «{title}»: мастеров с рассчитанной загрузкой нет — "
-                f"диаграмма не строится (прежних удалено {removed})."
+                f"лист «{title}»: мастеров с подтверждённой сменой нет — "
+                f"диаграмма не строится, в лист записано "
+                f"«{SUMMARY_CHART_EMPTY_NOTE}» (прежних диаграмм удалено "
+                f"{removed})."
             )
         return False
     start_row = int(block_start_row) + 1
@@ -2514,9 +2548,11 @@ def rewrite_summary_sheet(
 
     Под снимком, через пустую строку, пишется служебный блок диаграммы
     (мастер и числовая загрузка), он скрывается; диаграмма «Загрузка мастеров
-    за день, %» создаётся заново, прежние диаграммы листа удаляются. Новых
-    расчётов нет: числа берутся из готового `report.gantt`. При `dry_run`
-    ничего не пишется — показываются только диапазоны и число строк.
+    за день, %» создаётся заново, прежние диаграммы листа удаляются. Если
+    мастеров с подтверждённой сменой нет, блока и диаграммы нет — вместо них
+    пишется видимая строка «нет данных: нет мастеров с подтверждённой сменой».
+    Новых расчётов нет: числа берутся из готового `report.gantt`. При
+    `dry_run` ничего не пишется — показываются только диапазоны и число строк.
     """
     sheet = str(sheet_summary or "").strip() or SUMMARY_SHEET
     grid = [list(row) for row in _summary_block(report)]
@@ -2556,6 +2592,7 @@ def rewrite_summary_sheet(
 
     chart_rows = _summary_chart_rows(report)
     block_start: int | None = None
+    note_row: int | None = None
     payload = list(padded)
     if chart_rows:
         block_start = len(padded) + 1
@@ -2564,6 +2601,16 @@ def rewrite_summary_sheet(
         payload.append(list(SUMMARY_CHART_COLUMNS) + [""] * (width - 2))
         for name, value in chart_rows:
             payload.append([name, value] + [""] * (width - 2))
+    else:
+        # Мастеров с подтверждённой сменой нет: вместо пропавшей диаграммы в
+        # лист пишется видимая строка «нет данных» (индекс строки — 0-based).
+        note_row = len(padded) + 1
+        payload.append([""] * width)
+        payload.append([SUMMARY_CHART_EMPTY_NOTE] + [""] * (width - 1))
+        emit(
+            f"мастеров с подтверждённой сменой нет — в лист записана строка "
+            f"«{SUMMARY_CHART_EMPTY_NOTE}»"
+        )
 
     used_rows = len(rows)
     used_width = max([width] + [len(row) for row in rows])
@@ -2598,6 +2645,7 @@ def rewrite_summary_sheet(
             block_start_row=block_start if block_start is not None else 0,
             anchor_row=0,
             anchor_column=max(used_width, width),
+            note_row=note_row,
             log=emit,
         )
     return SheetSummaryPlan(

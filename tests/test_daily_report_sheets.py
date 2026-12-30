@@ -37,6 +37,8 @@ from dashboard.daily_report_sheets import (
     CALL_HEADER_ROW,
     CALL_PLAIN_CHANNELS,
     CALL_TITLE,
+    SUMMARY_CHART_EMPTY_NOTE,
+    SUMMARY_CHART_HIDDEN_STRATEGY,
     SUMMARY_CHART_TITLE,
     SUMMARY_TITLE,
     DailyReportSheetsError,
@@ -1006,6 +1008,132 @@ class SummarySheetCycleTests(TemporaryStoreTestCase):
         ]
         self.assertEqual(len(added), 2)
         self.assertEqual(len(deleted), 1)
+
+    def test_summary_chart_spec_shows_hidden_rows(self) -> None:
+        report = _minimal_report(
+            gantt=(
+                _gantt_row("Александра", 67),
+                _gantt_row("Елена", 40),
+            )
+        )
+        client = FakeSheetsClient({SUMMARY_SHEET: []})
+
+        rewrite_summary_sheet(report, client=client)
+
+        added = [item["addChart"] for item in client.requests if "addChart" in item]
+        self.assertEqual(len(added), 1)
+        chart = added[0]["chart"]
+        spec = chart["spec"]
+        # Служебные строки скрыты, поэтому без SHOW_ALL диаграмма пустая.
+        self.assertEqual(spec["hiddenDimensionStrategy"], "SHOW_ALL")
+        self.assertEqual(
+            spec["hiddenDimensionStrategy"], SUMMARY_CHART_HIDDEN_STRATEGY
+        )
+        hidden = [
+            item["updateDimensionProperties"]
+            for item in client.requests
+            if "updateDimensionProperties" in item
+        ]
+        self.assertEqual(len(hidden), 1)
+        self.assertTrue(hidden[0]["properties"]["hiddenByUser"])
+        block = hidden[0]["range"]
+        self.assertEqual(block["dimension"], "ROWS")
+        # Диапазон диаграммы — тот же блок строк: заголовок и мастера.
+        basic = spec["basicChart"]
+        self.assertEqual(basic["headerCount"], 1)
+        series = basic["series"][0]["series"]["sourceRange"]["sources"][0]
+        domain = basic["domains"][0]["domain"]["sourceRange"]["sources"][0]
+        self.assertEqual(domain["startColumnIndex"], 0)
+        self.assertEqual(domain["endColumnIndex"], 1)
+        self.assertEqual(series["startColumnIndex"], 1)
+        self.assertEqual(series["endColumnIndex"], 2)
+        for source in (domain, series):
+            self.assertEqual(source["sheetId"], block["sheetId"])
+            self.assertEqual(source["startRowIndex"], block["startIndex"] + 1)
+            self.assertEqual(source["endRowIndex"], block["endIndex"])
+        # Позиция диаграммы: якорь в первой строке, правее блока данных.
+        position = chart["position"]["overlayPosition"]
+        anchor = position["anchorCell"]
+        self.assertEqual(anchor["sheetId"], block["sheetId"])
+        self.assertEqual(anchor["rowIndex"], 0)
+        self.assertGreater(anchor["columnIndex"], 1)
+        self.assertGreater(position["widthPixels"], 0)
+        self.assertGreater(position["heightPixels"], 0)
+
+    def test_summary_without_shift_writes_no_data_note(self) -> None:
+        report = _minimal_report(gantt=(_gantt_row("Борис", None),))
+        client = FakeSheetsClient({SUMMARY_SHEET: [["старая строка"]]})
+        client.charts[SUMMARY_SHEET] = [{"chartId": 11}]
+        messages: list[str] = []
+
+        rewrite_summary_sheet(report, client=client, log=messages.append)
+
+        # Диаграмма не строится, прежняя удалена.
+        self.assertFalse([item for item in client.requests if "addChart" in item])
+        self.assertEqual(client.charts[SUMMARY_SHEET], [])
+        deleted = [
+            item["deleteEmbeddedObject"]["objectId"]
+            for item in client.requests
+            if "deleteEmbeddedObject" in item
+        ]
+        self.assertEqual(deleted, [11])
+        # Вместо диаграммы — видимая строка «нет данных».
+        grid = client.sheets[SUMMARY_SHEET]
+        notes = [
+            index
+            for index, row in enumerate(grid)
+            if row and row[0] == SUMMARY_CHART_EMPTY_NOTE
+        ]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(
+            SUMMARY_CHART_EMPTY_NOTE,
+            "нет данных: нет мастеров с подтверждённой сменой",
+        )
+        cells = [cell for row in grid for cell in row]
+        self.assertNotIn(SUMMARY_CHART_TITLE, cells)
+        self.assertTrue(any(SUMMARY_CHART_EMPTY_NOTE in text for text in messages))
+        # Строка показана: скрытие снимается, а не тянется с прошлого запуска.
+        unhide = [
+            item["updateDimensionProperties"]
+            for item in client.requests
+            if "updateDimensionProperties" in item
+        ]
+        self.assertEqual(len(unhide), 1)
+        self.assertFalse(unhide[0]["properties"]["hiddenByUser"])
+        self.assertEqual(unhide[0]["range"]["startIndex"], notes[0])
+        self.assertEqual(unhide[0]["range"]["endIndex"], notes[0] + 1)
+
+    def test_summary_without_any_gantt_writes_no_data_note(self) -> None:
+        report = _minimal_report()
+        client = FakeSheetsClient({SUMMARY_SHEET: []})
+
+        rewrite_summary_sheet(report, client=client)
+
+        self.assertFalse([item for item in client.requests if "addChart" in item])
+        cells = [cell for row in client.sheets[SUMMARY_SHEET] for cell in row]
+        self.assertIn(SUMMARY_CHART_EMPTY_NOTE, cells)
+
+    def test_summary_no_data_note_then_chart_hides_block_again(self) -> None:
+        client = FakeSheetsClient({SUMMARY_SHEET: []})
+
+        rewrite_summary_sheet(_minimal_report(), client=client)
+        rewrite_summary_sheet(
+            _minimal_report(gantt=(_gantt_row("Александра", 67),)), client=client
+        )
+
+        self.assertEqual(len(client.charts[SUMMARY_SHEET]), 1)
+        changes = [
+            item["updateDimensionProperties"]
+            for item in client.requests
+            if "updateDimensionProperties" in item
+        ]
+        hidden = [
+            change for change in changes if change["properties"]["hiddenByUser"]
+        ]
+        self.assertEqual(len(hidden), 1)
+        cells = [cell for row in client.sheets[SUMMARY_SHEET] for cell in row]
+        self.assertNotIn(SUMMARY_CHART_EMPTY_NOTE, cells)
+        self.assertIn(SUMMARY_CHART_TITLE, cells)
 
     def test_chart_failure_stops_with_sheet_error(self) -> None:
         class _NoChartClient(FakeSheetsClient):
